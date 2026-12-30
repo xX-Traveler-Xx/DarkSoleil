@@ -45,7 +45,8 @@ size_t AudioCapture::PopSamples(std::vector<int16_t>& outSamples, size_t maxSamp
 }
 
 void AudioCapture::CaptureLoop() {
-    HRESULT hr = CoInitializeEx(nullptr, COINIT_MULTITHREADED);
+    // ВАЖНО ДЛЯ WIN11 WASAPI LOOPBACK: используем COINIT_APARTMENTTHREADED
+    HRESULT hr = CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED);
     bool comInit = SUCCEEDED(hr);
 
     IMMDeviceEnumerator* enumerator = nullptr;
@@ -69,7 +70,7 @@ void AudioCapture::CaptureLoop() {
         return;
     }
 
-    if (FAILED(enumerator->GetDefaultAudioEndpoint(eRender, eConsole, &device))) {
+    if (FAILED(enumerator->GetDefaultAudioEndpoint(eRender, eMultimedia, &device))) {
         std::cerr << "[AUDIO] Устройство вывода звука не найдено.\n";
         cleanup();
         return;
@@ -87,9 +88,19 @@ void AudioCapture::CaptureLoop() {
         return;
     }
 
-    // Инициализируем WASAPI в режиме Loopback (захват системного звука)
-    if (FAILED(audioClient->Initialize(AUDCLNT_SHAREMODE_SHARED, AUDCLNT_STREAMFLAGS_LOOPBACK, 10000000, 0, mixFormat, nullptr))) {
-        std::cerr << "[AUDIO] Ошибка инициализации WASAPI Loopback.\n";
+    // Инициализируем Loopback с нулевой длительностью буфера (0) и точным mixFormat
+    HRESULT initHr = audioClient->Initialize(
+        AUDCLNT_SHAREMODE_SHARED,
+        AUDCLNT_STREAMFLAGS_LOOPBACK,
+        0,
+        0,
+        mixFormat,
+        nullptr
+    );
+
+    if (FAILED(initHr)) {
+        std::cerr << "[AUDIO] Ошибка инициализации WASAPI Loopback (HRESULT: 0x"
+            << std::hex << initHr << std::dec << ").\n";
         cleanup();
         return;
     }
@@ -106,7 +117,13 @@ void AudioCapture::CaptureLoop() {
         return;
     }
 
-    std::cout << "[AUDIO] Захват системного звука запущен (" << mixFormat->nSamplesPerSec << " Гц, " << mixFormat->nChannels << " канала).\n";
+    std::cout << "[AUDIO] Захват системного звука запущен (" << mixFormat->nSamplesPerSec << " Гц, " << mixFormat->nChannels << " канала)!\n";
+
+    bool isFloat = (mixFormat->wFormatTag == WAVE_FORMAT_IEEE_FLOAT);
+    if (mixFormat->wFormatTag == WAVE_FORMAT_EXTENSIBLE && mixFormat->cbSize >= 22) {
+        auto* ext = reinterpret_cast<WAVEFORMATEXTENSIBLE*>(mixFormat);
+        isFloat = (ext->SubFormat == KSDATAFORMAT_SUBTYPE_IEEE_FLOAT);
+    }
 
     while (m_running.load()) {
         Sleep(5);
@@ -121,35 +138,36 @@ void AudioCapture::CaptureLoop() {
                 break;
             }
 
-            std::lock_guard<std::mutex> lock(m_bufferMutex);
-            const float* floatSamples = reinterpret_cast<const float*>(pData);
-            UINT32 channels = mixFormat->nChannels;
+            {
+                std::lock_guard<std::mutex> lock(m_bufferMutex);
+                UINT32 channels = mixFormat->nChannels;
 
-            for (UINT32 frame = 0; frame < numFramesAvailable; ++frame) {
-                float left = 0.0f;
-                float right = 0.0f;
+                for (UINT32 frame = 0; frame < numFramesAvailable; ++frame) {
+                    int16_t sLeft = 0;
+                    int16_t sRight = 0;
 
-                if (!(flags & AUDCLNT_BUFFERFLAGS_SILENT) && pData != nullptr) {
-                    if (channels >= 2) {
-                        left = floatSamples[frame * channels];
-                        right = floatSamples[frame * channels + 1];
+                    if (!(flags & AUDCLNT_BUFFERFLAGS_SILENT) && pData != nullptr) {
+                        if (isFloat) {
+                            const float* fData = reinterpret_cast<const float*>(pData);
+                            float l = (channels >= 2) ? fData[frame * channels] : fData[frame];
+                            float r = (channels >= 2) ? fData[frame * channels + 1] : l;
+                            sLeft = static_cast<int16_t>((std::clamp)(l, -1.0f, 1.0f) * 32767.0f);
+                            sRight = static_cast<int16_t>((std::clamp)(r, -1.0f, 1.0f) * 32767.0f);
+                        }
+                        else if (mixFormat->wBitsPerSample == 16) {
+                            const int16_t* iData = reinterpret_cast<const int16_t*>(pData);
+                            sLeft = (channels >= 2) ? iData[frame * channels] : iData[frame];
+                            sRight = (channels >= 2) ? iData[frame * channels + 1] : sLeft;
+                        }
                     }
-                    else if (channels == 1) {
-                        left = right = floatSamples[frame];
+
+                    if (m_available + 2 <= MAX_BUFFER_SAMPLES) {
+                        m_ringBuffer[m_writePos] = sLeft;
+                        m_writePos = (m_writePos + 1) % MAX_BUFFER_SAMPLES;
+                        m_ringBuffer[m_writePos] = sRight;
+                        m_writePos = (m_writePos + 1) % MAX_BUFFER_SAMPLES;
+                        m_available += 2;
                     }
-                }
-
-                // Конвертация float [-1.0..1.0] в чистый 16-бит PCM
-                int16_t sLeft = static_cast<int16_t>((std::clamp)(left, -1.0f, 1.0f) * 32767.0f);
-                int16_t sRight = static_cast<int16_t>((std::clamp)(right, -1.0f, 1.0f) * 32767.0f);
-
-                // Запись в кольцевой буфер с защитой от переполнения
-                if (m_available + 2 <= MAX_BUFFER_SAMPLES) {
-                    m_ringBuffer[m_writePos] = sLeft;
-                    m_writePos = (m_writePos + 1) % MAX_BUFFER_SAMPLES;
-                    m_ringBuffer[m_writePos] = sRight;
-                    m_writePos = (m_writePos + 1) % MAX_BUFFER_SAMPLES;
-                    m_available += 2;
                 }
             }
 
