@@ -137,12 +137,14 @@
   <ItemGroup>
     <ClInclude Include="AudioCapture.h" />
     <ClInclude Include="BtCore.h" />
+    <ClInclude Include="SbcEncoder.h" />
     <ClInclude Include="UsbTransport.h" />
   </ItemGroup>
   <ItemGroup>
     <ClCompile Include="AudioCapture.cpp" />
     <ClCompile Include="BtCore.cpp" />
     <ClCompile Include="main.cpp" />
+    <ClCompile Include="SbcEncoder.cpp" />
     <ClCompile Include="UsbTransport.cpp" />
   </ItemGroup>
   <Import Project="$(VCTargetsPath)\Microsoft.Cpp.targets" />

@@ -2,6 +2,7 @@
 
 #include "UsbTransport.h"
 #include "AudioCapture.h"
+#include "SbcEncoder.h"
 #include <array>
 #include <string>
 #include <vector>
@@ -41,10 +42,10 @@ private:
     std::string ParseEirName(const uint8_t* eirData, size_t len);
     bool SendL2capPacket(uint16_t cid, const std::vector<uint8_t>& payload);
     void AudioStreamLoop();
-    std::vector<uint8_t> EncodeSbcFrame(const int16_t* pcmSamples, size_t frameCount);
 
     UsbTransport& m_usb;
     AudioCapture& m_audio;
+    SbcEncoder m_sbcEncoder;
 
     std::array<uint8_t, 6> m_localMac{};
     std::array<uint8_t, 6> m_remoteMac{};

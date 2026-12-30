@@ -5,6 +5,7 @@
 #include <iomanip>
 #include <cstring>
 #include <chrono>
+#include <cmath>
 
 std::string BtDeviceInfo::MacToString() const {
     std::ostringstream oss;
@@ -47,7 +48,6 @@ bool BtCore::WaitForCommandComplete(uint16_t expectedOpcode, std::vector<uint8_t
 bool BtCore::InitializeChip() {
     std::cout << "  [*] Очистка буферов и сброс контроллера CSR8510...\n";
 
-    // Полная очистка зависших пакетов в USB-каналах (Event + ACL)
     std::vector<uint8_t> flushBuf;
     for (int i = 0; i < 15; ++i) {
         if (!m_usb.ReadHciEvent(flushBuf, 15)) break;
@@ -73,17 +73,14 @@ bool BtCore::InitializeChip() {
         return false;
     }
 
-    // Открываем полную маску HCI-событий для CSR8510
     uint8_t setEventMask[] = { 0x01, 0x0C, 0x08, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0x3F };
     m_usb.SendHciCommand(setEventMask, sizeof(setEventMask));
     WaitForCommandComplete(0x0C01, ev, 500);
 
-    // Включаем Extended Inquiry Response (RSSI + EIR)
     uint8_t writeInqMode[] = { 0x45, 0x0C, 0x01, 0x02 };
     m_usb.SendHciCommand(writeInqMode, sizeof(writeInqMode));
     WaitForCommandComplete(0x0C45, ev, 500);
 
-    // Читаем локальный MAC-адрес
     uint8_t readBdAddr[] = { 0x09, 0x10, 0x00 };
     if (m_usb.SendHciCommand(readBdAddr, sizeof(readBdAddr))) {
         if (WaitForCommandComplete(0x1009, ev, 1000) && ev.size() >= 12) {
@@ -93,12 +90,10 @@ bool BtCore::InitializeChip() {
         }
     }
 
-    // Включаем Simple Pairing Mode (SSP)
     uint8_t writeSsp[] = { 0x56, 0x0C, 0x01, 0x01 };
     m_usb.SendHciCommand(writeSsp, sizeof(writeSsp));
     WaitForCommandComplete(0x0C56, ev, 500);
 
-    // Открываем приёмник (Inquiry + Page Scan) и снимаем фильтры
     uint8_t writeScan[] = { 0x1A, 0x0C, 0x01, 0x03 };
     m_usb.SendHciCommand(writeScan, sizeof(writeScan));
     WaitForCommandComplete(0x0C1A, ev, 500);
@@ -152,7 +147,6 @@ std::string BtCore::QueryRemoteName(const std::array<uint8_t, 6>& mac) {
     }
     return "Без имени";
 }
-
 std::vector<BtDeviceInfo> BtCore::ScanDevices(uint8_t durationSeconds) {
     std::vector<BtDeviceInfo> found;
     uint8_t inquiryLen = (durationSeconds * 100) / 128;
@@ -254,6 +248,7 @@ bool BtCore::SendL2capPacket(uint16_t cid, const std::vector<uint8_t>& payload) 
 
     return m_usb.SendAclData(packet.data(), uint16_t(packet.size()));
 }
+
 bool BtCore::ConnectA2DP(const std::array<uint8_t, 6>& targetMac) {
     Disconnect();
     m_remoteMac = targetMac;
@@ -273,32 +268,40 @@ bool BtCore::ConnectA2DP(const std::array<uint8_t, 6>& targetMac) {
 
     if (!m_usb.SendHciCommand(createConn, sizeof(createConn))) return false;
 
+    auto handleHciEvent = [&](const std::vector<uint8_t>& ev) {
+        if (ev.empty()) return;
+        if (ev[0] == 0x17 && ev.size() >= 8) {
+            uint8_t negReply[9] = { 0x0C, 0x04, 0x06 };
+            std::memcpy(&negReply[3], &ev[2], 6);
+            m_usb.SendHciCommand(negReply, sizeof(negReply));
+        }
+        else if (ev[0] == 0x31 && ev.size() >= 8) {
+            uint8_t ioReply[12] = { 0x2B, 0x04, 0x09 };
+            std::memcpy(&ioReply[3], &ev[2], 6);
+            ioReply[9] = 0x03;
+            ioReply[10] = 0x00;
+            ioReply[11] = 0x00;
+            m_usb.SendHciCommand(ioReply, sizeof(ioReply));
+        }
+        else if (ev[0] == 0x33 && ev.size() >= 8) {
+            uint8_t confReply[9] = { 0x2C, 0x04, 0x06 };
+            std::memcpy(&confReply[3], &ev[2], 6);
+            m_usb.SendHciCommand(confReply, sizeof(confReply));
+        }
+        else if (ev[0] == 0x18) {
+            std::cout << "  [+] Ключ сопряжения (Link Key) сгенерирован наушниками!\n";
+        }
+        };
+
     auto start = std::chrono::steady_clock::now();
     bool aclReady = false;
     while (std::chrono::duration_cast<std::chrono::seconds>(std::chrono::steady_clock::now() - start).count() < 10) {
         std::vector<uint8_t> ev;
         if (m_usb.ReadHciEvent(ev, 200)) {
             if (ev.empty()) continue;
+            handleHciEvent(ev);
 
-            if (ev[0] == 0x17 && ev.size() >= 8) {
-                uint8_t negReply[9] = { 0x0C, 0x04, 0x06 };
-                std::memcpy(&negReply[3], &ev[2], 6);
-                m_usb.SendHciCommand(negReply, sizeof(negReply));
-            }
-            else if (ev[0] == 0x31 && ev.size() >= 8) {
-                uint8_t ioReply[12] = { 0x2B, 0x04, 0x09 };
-                std::memcpy(&ioReply[3], &ev[2], 6);
-                ioReply[9] = 0x03;
-                ioReply[10] = 0x00;
-                ioReply[11] = 0x00;
-                m_usb.SendHciCommand(ioReply, sizeof(ioReply));
-            }
-            else if (ev[0] == 0x33 && ev.size() >= 8) {
-                uint8_t confReply[9] = { 0x2C, 0x04, 0x06 };
-                std::memcpy(&confReply[3], &ev[2], 6);
-                m_usb.SendHciCommand(confReply, sizeof(confReply));
-            }
-            else if (ev[0] == 0x03 && ev.size() >= 13) {
+            if (ev[0] == 0x03 && ev.size() >= 13) {
                 if (ev[2] == 0x00) {
                     m_aclHandle = ev[3] | (uint16_t(ev[4]) << 8);
                     aclReady = true;
@@ -318,7 +321,27 @@ bool BtCore::ConnectA2DP(const std::array<uint8_t, 6>& targetMac) {
     }
 
     m_connected.store(true);
-    std::cout << "  [BT] ACL-канал открыт (Handle: 0x" << std::hex << m_aclHandle << std::dec << "). Настройка A2DP...\n";
+    std::cout << "  [BT] ACL-канал открыт (Handle: 0x" << std::hex << m_aclHandle << std::dec << "). Аутентификация...\n";
+
+    uint8_t authCmd[5] = {
+        0x11, 0x04, 0x02,
+        uint8_t(m_aclHandle & 0xFF),
+        uint8_t((m_aclHandle >> 8) & 0xFF)
+    };
+    m_usb.SendHciCommand(authCmd, sizeof(authCmd));
+
+    auto authStart = std::chrono::steady_clock::now();
+    while (std::chrono::duration_cast<std::chrono::seconds>(std::chrono::steady_clock::now() - authStart).count() < 6) {
+        std::vector<uint8_t> ev;
+        if (m_usb.ReadHciEvent(ev, 150)) {
+            if (ev.empty()) continue;
+            handleHciEvent(ev);
+            if (ev[0] == 0x06 && ev.size() >= 5) {
+                std::cout << "  [BT] Аутентификация завершена (статус: 0x" << std::hex << int(ev[2]) << std::dec << ").\n";
+                break;
+            }
+        }
+    }
 
     uint8_t encCmd[6] = {
         0x13, 0x04, 0x03,
@@ -327,19 +350,19 @@ bool BtCore::ConnectA2DP(const std::array<uint8_t, 6>& targetMac) {
         0x01
     };
     m_usb.SendHciCommand(encCmd, sizeof(encCmd));
-    Sleep(200);
-
-    // Ожидаем ответы L2CAP и заодно подтверждаем входящие Config Request от наушников
+    Sleep(300);
     auto waitL2capResponse = [&](uint16_t expectedLocalCid, uint8_t expectedCode, std::vector<uint8_t>& outPayload, int timeoutMs) -> bool {
         auto t0 = std::chrono::steady_clock::now();
         while (std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - t0).count() < timeoutMs) {
+            std::vector<uint8_t> ev;
+            if (m_usb.ReadHciEvent(ev, 10)) handleHciEvent(ev);
+
             std::vector<uint8_t> acl;
-            if (m_usb.ReadAclData(acl, 80) && acl.size() >= 9) {
+            if (m_usb.ReadAclData(acl, 60) && acl.size() >= 9) {
                 uint16_t cid = acl[6] | (uint16_t(acl[7]) << 8);
                 uint8_t code = acl[8];
 
-                // Если наушники прислали свой L2CAP Config Request (0x04 на CID 0x0001) — сразу отвечаем Success (0x05)
-                if (cid == 0x0001 && code == 0x04 && acl.size() >= 12) {
+                if (cid == 0x0001 && code == 0x04 && acl.size() >= 14) {
                     uint8_t reqId = acl[9];
                     uint16_t ourCid = acl[12] | (uint16_t(acl[13]) << 8);
                     uint16_t peerCid = (ourCid == 0x0041) ? m_avdtpMediaCid : m_avdtpSignalingCid;
@@ -363,10 +386,9 @@ bool BtCore::ConnectA2DP(const std::array<uint8_t, 6>& targetMac) {
 
     std::vector<uint8_t> resp;
 
-    // 1. Сигнальный канал L2CAP (PSM = 0x0019, Local CID = 0x0040)
     std::vector<uint8_t> l2capConnReq = { 0x02, 0x01, 0x04, 0x00, 0x19, 0x00, 0x40, 0x00 };
     SendL2capPacket(0x0001, l2capConnReq);
-    if (waitL2capResponse(0x0001, 0x03, resp, 1500) && resp.size() >= 12) {
+    if (waitL2capResponse(0x0001, 0x03, resp, 2000) && resp.size() >= 12) {
         m_avdtpSignalingCid = resp[4] | (uint16_t(resp[5]) << 8);
         std::cout << "  [BT] Сигнальный канал L2CAP открыт (Remote CID: 0x" << std::hex << m_avdtpSignalingCid << std::dec << ")\n";
         std::vector<uint8_t> cfgReq = {
@@ -375,10 +397,9 @@ bool BtCore::ConnectA2DP(const std::array<uint8_t, 6>& targetMac) {
             0x00, 0x00, 0x01, 0x02, 0xA0, 0x02
         };
         SendL2capPacket(0x0001, cfgReq);
-        waitL2capResponse(0x0001, 0x05, resp, 600);
+        waitL2capResponse(0x0001, 0x05, resp, 800);
     }
 
-    // 2. AVDTP Discover — ищем реальный Audio Sink SEID наушников
     std::vector<uint8_t> avdtpDiscover = { 0x00, 0x01 };
     SendL2capPacket(m_avdtpSignalingCid, avdtpDiscover);
     if (waitL2capResponse(0x0040, 0x02, resp, 1500) && resp.size() >= 4) {
@@ -394,7 +415,6 @@ bool BtCore::ConnectA2DP(const std::array<uint8_t, 6>& targetMac) {
         }
     }
 
-    // 3. AVDTP Set Configuration (44.1 кГц, Joint Stereo, Bitpool 53)
     std::vector<uint8_t> avdtpSetConfig = {
         0x10, 0x03,
         uint8_t(m_remoteSeid << 2),
@@ -402,19 +422,17 @@ bool BtCore::ConnectA2DP(const std::array<uint8_t, 6>& targetMac) {
         0x01, 0x00,
         0x07, 0x06,
         0x00, 0x00,
-        0x21,
+        0x22,
         0x15,
         0x02, 0x35
     };
     SendL2capPacket(m_avdtpSignalingCid, avdtpSetConfig);
     waitL2capResponse(0x0040, 0x12, resp, 800);
 
-    // 4. AVDTP Open Stream
     std::vector<uint8_t> avdtpOpen = { 0x20, 0x06, uint8_t(m_remoteSeid << 2) };
     SendL2capPacket(m_avdtpSignalingCid, avdtpOpen);
     waitL2capResponse(0x0040, 0x22, resp, 800);
 
-    // 5. Медиа-канал L2CAP (PSM = 0x0019, Local CID = 0x0041)
     std::vector<uint8_t> l2capMediaReq = { 0x02, 0x03, 0x04, 0x00, 0x19, 0x00, 0x41, 0x00 };
     SendL2capPacket(0x0001, l2capMediaReq);
     if (waitL2capResponse(0x0001, 0x03, resp, 1500) && resp.size() >= 12) {
@@ -426,10 +444,9 @@ bool BtCore::ConnectA2DP(const std::array<uint8_t, 6>& targetMac) {
             0x00, 0x00, 0x01, 0x02, 0xA0, 0x02
         };
         SendL2capPacket(0x0001, cfgMedia);
-        waitL2capResponse(0x0001, 0x05, resp, 600);
+        waitL2capResponse(0x0001, 0x05, resp, 800);
     }
 
-    // 6. AVDTP Start Stream
     std::vector<uint8_t> avdtpStart = { 0x30, 0x07, uint8_t(m_remoteSeid << 2) };
     SendL2capPacket(m_avdtpSignalingCid, avdtpStart);
     waitL2capResponse(0x0040, 0x32, resp, 800);
@@ -438,52 +455,9 @@ bool BtCore::ConnectA2DP(const std::array<uint8_t, 6>& targetMac) {
     return true;
 }
 
-static uint8_t ComputeSbcCrc8(const uint8_t* data, size_t bits) {
-    uint8_t crc = 0x0F;
-    size_t bytes = bits / 8;
-    for (size_t i = 0; i < bytes; ++i) {
-        crc ^= data[i];
-        for (int b = 0; b < 8; ++b) {
-            if (crc & 0x80) crc = uint8_t((crc << 1) ^ 0x1D);
-            else crc = uint8_t(crc << 1);
-        }
-    }
-    return crc;
-}
-
-std::vector<uint8_t> BtCore::EncodeSbcFrame(const int16_t* pcmSamples, size_t frameCount) {
-    constexpr size_t SBC_FRAME_LEN = 119;
-    std::vector<uint8_t> sbc(SBC_FRAME_LEN, 0);
-
-    sbc.at(0) = 0x9C;
-    sbc.at(1) = 0xBD;
-    sbc.at(2) = 0x35;
-
-    for (size_t i = 4; i <= 12; ++i) {
-        sbc.at(i) = 0xEE;
-    }
-
-    uint8_t crcBuf[11] = {};
-    crcBuf[0] = sbc.at(1);
-    crcBuf[1] = sbc.at(2);
-    for (int i = 0; i < 9; ++i) crcBuf[2 + i] = sbc.at(4 + i);
-    sbc.at(3) = ComputeSbcCrc8(crcBuf, 88);
-
-    size_t outIdx = 13;
-    for (size_t i = 0; i < frameCount && outIdx + 1 < SBC_FRAME_LEN; i += 2) {
-        int32_t left = pcmSamples[i * 2];
-        int32_t right = pcmSamples[i * 2 + 1];
-        uint16_t uLeft = uint16_t(left + 32768);
-        uint16_t uRight = uint16_t(right + 32768);
-        sbc.at(outIdx++) = uint8_t(uLeft >> 8);
-        sbc.at(outIdx++) = uint8_t(uRight >> 8);
-    }
-
-    return sbc;
-}
-
 bool BtCore::StartAudioStream() {
     if (!m_connected.load() || m_streaming.load()) return false;
+    m_sbcEncoder.Reset();
     m_streaming.store(true);
     m_streamThread = std::thread(&BtCore::AudioStreamLoop, this);
     return true;
@@ -496,46 +470,72 @@ void BtCore::AudioStreamLoop() {
 
     constexpr size_t FRAMES_PER_PACKET = 5;
     constexpr size_t SAMPLES_PER_FRAME = 128 * 2;
+    auto nextPacketTime = std::chrono::steady_clock::now();
+    int logCounter = 0;
 
     while (m_streaming.load() && m_connected.load()) {
         std::vector<int16_t> pcm;
         size_t got = m_audio.PopSamples(pcm, FRAMES_PER_PACKET * SAMPLES_PER_FRAME);
 
         if (got < FRAMES_PER_PACKET * SAMPLES_PER_FRAME) {
-            Sleep(5);
+            Sleep(2);
             continue;
         }
 
+        if (++logCounter >= 70) {
+            logCounter = 0;
+            int16_t peak = 0;
+            for (int16_t s : pcm) {
+                int16_t val = (s < 0) ? -s : s;
+                if (val > peak) peak = val;
+            }
+            std::cout << "  [AUDIO-LVL] Пик сигнала с Windows: " << peak << " / 32767\n";
+        }
+
         std::vector<uint8_t> mediaPacket;
-        mediaPacket.reserve(13 + FRAMES_PER_PACKET * 119);
+        mediaPacket.reserve(13 + FRAMES_PER_PACKET * 118);
 
         mediaPacket.push_back(0x80);
         mediaPacket.push_back(0x60);
         mediaPacket.push_back(uint8_t((rtpSeq >> 8) & 0xFF));
         mediaPacket.push_back(uint8_t(rtpSeq & 0xFF));
         rtpSeq++;
+
         mediaPacket.push_back(uint8_t((rtpTimestamp >> 24) & 0xFF));
         mediaPacket.push_back(uint8_t((rtpTimestamp >> 16) & 0xFF));
         mediaPacket.push_back(uint8_t((rtpTimestamp >> 8) & 0xFF));
         mediaPacket.push_back(uint8_t(rtpTimestamp & 0xFF));
         rtpTimestamp += 128 * FRAMES_PER_PACKET;
+
         mediaPacket.push_back(0x00);
         mediaPacket.push_back(0x00);
         mediaPacket.push_back(0x00);
         mediaPacket.push_back(0x01);
+
         mediaPacket.push_back(uint8_t(FRAMES_PER_PACKET));
+
         for (size_t f = 0; f < FRAMES_PER_PACKET; ++f) {
-            auto sbcFrame = EncodeSbcFrame(&pcm[f * SAMPLES_PER_FRAME], 128);
+            auto sbcFrame = m_sbcEncoder.EncodeFrame(&pcm[f * SAMPLES_PER_FRAME]);
             mediaPacket.insert(mediaPacket.end(), sbcFrame.begin(), sbcFrame.end());
         }
+
         if (!SendL2capPacket(m_avdtpMediaCid, mediaPacket)) {
             std::cerr << "  [STREAM] Ошибка отправки аудиопакета.\n";
             m_connected.store(false);
             break;
         }
-        Sleep(13);
+
+        nextPacketTime += std::chrono::microseconds(14512);
+        auto now = std::chrono::steady_clock::now();
+        if (nextPacketTime > now) {
+            std::this_thread::sleep_until(nextPacketTime);
+        }
+        else {
+            nextPacketTime = now;
+        }
     }
 }
+
 void BtCore::Disconnect() {
     if (m_streaming.exchange(false)) {
         if (m_streamThread.joinable()) {
@@ -545,16 +545,17 @@ void BtCore::Disconnect() {
     if (m_connected.exchange(false) && m_aclHandle != 0 && m_usb.IsOpen()) {
         std::cout << "  [BT] Разрыв соединения с наушниками...\n";
         std::vector<uint8_t> discCmd = {
-        0x06, 0x04, 0x03,
-        uint8_t(m_aclHandle & 0xFF),
-        uint8_t((m_aclHandle >> 8) & 0xFF),
-        0x13
+            0x06, 0x04, 0x03,
+            uint8_t(m_aclHandle & 0xFF),
+            uint8_t((m_aclHandle >> 8) & 0xFF),
+            0x13
         };
         m_usb.SendHciCommand(discCmd.data(), uint16_t(discCmd.size()));
         Sleep(100);
     }
     m_aclHandle = 0;
 }
+
 bool BtCore::SaveSavedMac(const std::array<uint8_t, 6>& mac, const std::string& filename) {
     std::ofstream file(filename, std::ios::trunc);
     if (!file.is_open()) return false;
@@ -565,6 +566,7 @@ bool BtCore::SaveSavedMac(const std::array<uint8_t, 6>& mac, const std::string& 
     }
     return true;
 }
+
 bool BtCore::LoadSavedMac(std::array<uint8_t, 6>& outMac, const std::string& filename) {
     std::ifstream file(filename);
     if (!file.is_open()) return false;
