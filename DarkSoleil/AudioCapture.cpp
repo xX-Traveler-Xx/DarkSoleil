@@ -1,7 +1,36 @@
 #include "AudioCapture.h"
+#pragma comment(lib, "mmdevapi.lib")
+#include <audioclientactivationparams.h>
+#include <wrl/implements.h>
 #include <iostream>
 #include <algorithm>
 #include <cmath>
+
+using namespace Microsoft::WRL;
+
+// Обработчик асинхронной активации системного Loopback-потока (Windows 10/11)
+class LoopbackCompletionHandler : public RuntimeClass<RuntimeClassFlags<ClassicCom>, FtmBase, IActivateAudioInterfaceCompletionHandler> {
+public:
+    HANDLE eventHandle = CreateEventW(nullptr, FALSE, FALSE, nullptr);
+    HRESULT activateResult = E_FAIL;
+    IAudioClient* audioClient = nullptr;
+
+    ~LoopbackCompletionHandler() {
+        if (eventHandle) CloseHandle(eventHandle);
+    }
+
+    STDMETHOD(ActivateCompleted)(IActivateAudioInterfaceAsyncOperation* operation) override {
+        IUnknown* punk = nullptr;
+        HRESULT hrActivate = E_FAIL;
+        if (SUCCEEDED(operation->GetActivateResult(&hrActivate, &punk)) && SUCCEEDED(hrActivate) && punk) {
+            punk->QueryInterface(__uuidof(IAudioClient), reinterpret_cast<void**>(&audioClient));
+            punk->Release();
+        }
+        activateResult = hrActivate;
+        SetEvent(eventHandle);
+        return S_OK;
+    }
+};
 
 AudioCapture::AudioCapture() {
     m_ringBuffer.resize(MAX_BUFFER_SAMPLES, 0);
@@ -45,62 +74,78 @@ size_t AudioCapture::PopSamples(std::vector<int16_t>& outSamples, size_t maxSamp
 }
 
 void AudioCapture::CaptureLoop() {
-    // ВАЖНО ДЛЯ WIN11 WASAPI LOOPBACK: используем COINIT_APARTMENTTHREADED
-    HRESULT hr = CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED);
+    HRESULT hr = CoInitializeEx(nullptr, COINIT_MULTITHREADED);
     bool comInit = SUCCEEDED(hr);
 
-    IMMDeviceEnumerator* enumerator = nullptr;
-    IMMDevice* device = nullptr;
     IAudioClient* audioClient = nullptr;
     IAudioCaptureClient* captureClient = nullptr;
-    WAVEFORMATEX* mixFormat = nullptr;
 
     auto cleanup = [&]() {
         if (captureClient) captureClient->Release();
         if (audioClient) { audioClient->Stop(); audioClient->Release(); }
-        if (mixFormat) CoTaskMemFree(mixFormat);
-        if (device) device->Release();
-        if (enumerator) enumerator->Release();
         if (comInit) CoUninitialize();
         };
 
-    if (FAILED(CoCreateInstance(__uuidof(MMDeviceEnumerator), nullptr, CLSCTX_ALL, __uuidof(IMMDeviceEnumerator), (void**)&enumerator))) {
-        std::cerr << "[AUDIO] Ошибка создания MMDeviceEnumerator.\n";
+    // Настраиваем захват всего звука системы (исключая собственный PID DarkSoleil)
+    AUDIOCLIENT_ACTIVATION_PARAMS audioclientActivationParams = {};
+    audioclientActivationParams.ActivationType = AUDIOCLIENT_ACTIVATION_TYPE_PROCESS_LOOPBACK;
+    audioclientActivationParams.ProcessLoopbackParams.ProcessLoopbackMode = PROCESS_LOOPBACK_MODE_EXCLUDE_TARGET_PROCESS_TREE;
+    audioclientActivationParams.ProcessLoopbackParams.TargetProcessId = GetCurrentProcessId();
+
+    PROPVARIANT activateParams = {};
+    activateParams.vt = VT_BLOB;
+    activateParams.blob.cbSize = sizeof(audioclientActivationParams);
+    activateParams.blob.pBlobData = reinterpret_cast<BYTE*>(&audioclientActivationParams);
+
+    ComPtr<LoopbackCompletionHandler> handler = Make<LoopbackCompletionHandler>();
+    IActivateAudioInterfaceAsyncOperation* asyncOp = nullptr;
+
+    hr = ActivateAudioInterfaceAsync(
+        VIRTUAL_AUDIO_DEVICE_PROCESS_LOOPBACK,
+        __uuidof(IAudioClient),
+        &activateParams,
+        handler.Get(),
+        &asyncOp
+    );
+
+    if (FAILED(hr) || !asyncOp) {
+        std::cerr << "[AUDIO] Ошибка ActivateAudioInterfaceAsync (0x" << std::hex << hr << std::dec << ").\n";
         cleanup();
         return;
     }
 
-    if (FAILED(enumerator->GetDefaultAudioEndpoint(eRender, eMultimedia, &device))) {
-        std::cerr << "[AUDIO] Устройство вывода звука не найдено.\n";
+    WaitForSingleObject(handler->eventHandle, 3000);
+    asyncOp->Release();
+
+    if (FAILED(handler->activateResult) || !handler->audioClient) {
+        std::cerr << "[AUDIO] Сбой активации Process Loopback (0x" << std::hex << handler->activateResult << std::dec << ").\n";
         cleanup();
         return;
     }
 
-    if (FAILED(device->Activate(__uuidof(IAudioClient), CLSCTX_ALL, nullptr, (void**)&audioClient))) {
-        std::cerr << "[AUDIO] Не удалось активировать IAudioClient.\n";
-        cleanup();
-        return;
-    }
+    audioClient = handler->audioClient;
 
-    if (FAILED(audioClient->GetMixFormat(&mixFormat))) {
-        std::cerr << "[AUDIO] Ошибка получения формата микшера.\n";
-        cleanup();
-        return;
-    }
+    // Сразу запрашиваем чистый формат 44.1 кГц / 16 бит / Стерео (идеально для A2DP SBC)
+    WAVEFORMATEX pcmFormat = {};
+    pcmFormat.wFormatTag = WAVE_FORMAT_PCM;
+    pcmFormat.nChannels = 2;
+    pcmFormat.nSamplesPerSec = 44100;
+    pcmFormat.wBitsPerSample = 16;
+    pcmFormat.nBlockAlign = 4;
+    pcmFormat.nAvgBytesPerSec = 44100 * 4;
+    pcmFormat.cbSize = 0;
 
-    // Инициализируем Loopback с нулевой длительностью буфера (0) и точным mixFormat
     HRESULT initHr = audioClient->Initialize(
         AUDCLNT_SHAREMODE_SHARED,
-        AUDCLNT_STREAMFLAGS_LOOPBACK,
+        AUDCLNT_STREAMFLAGS_LOOPBACK | AUDCLNT_STREAMFLAGS_AUTOCONVERTPCM | AUDCLNT_STREAMFLAGS_SRC_DEFAULT_QUALITY,
+        200000, // 20 мс буфер
         0,
-        0,
-        mixFormat,
+        &pcmFormat,
         nullptr
     );
 
     if (FAILED(initHr)) {
-        std::cerr << "[AUDIO] Ошибка инициализации WASAPI Loopback (HRESULT: 0x"
-            << std::hex << initHr << std::dec << ").\n";
+        std::cerr << "[AUDIO] Ошибка инициализации Process Loopback (HRESULT: 0x" << std::hex << initHr << std::dec << ").\n";
         cleanup();
         return;
     }
@@ -117,13 +162,7 @@ void AudioCapture::CaptureLoop() {
         return;
     }
 
-    std::cout << "[AUDIO] Захват системного звука запущен (" << mixFormat->nSamplesPerSec << " Гц, " << mixFormat->nChannels << " канала)!\n";
-
-    bool isFloat = (mixFormat->wFormatTag == WAVE_FORMAT_IEEE_FLOAT);
-    if (mixFormat->wFormatTag == WAVE_FORMAT_EXTENSIBLE && mixFormat->cbSize >= 22) {
-        auto* ext = reinterpret_cast<WAVEFORMATEXTENSIBLE*>(mixFormat);
-        isFloat = (ext->SubFormat == KSDATAFORMAT_SUBTYPE_IEEE_FLOAT);
-    }
+    std::cout << "[AUDIO] Захват системного звука запущен (Process Loopback: 44100 Гц, 16-бит Stereo)!\n";
 
     while (m_running.load()) {
         Sleep(5);
@@ -140,26 +179,11 @@ void AudioCapture::CaptureLoop() {
 
             {
                 std::lock_guard<std::mutex> lock(m_bufferMutex);
-                UINT32 channels = mixFormat->nChannels;
+                const int16_t* pcmSamples = reinterpret_cast<const int16_t*>(pData);
 
                 for (UINT32 frame = 0; frame < numFramesAvailable; ++frame) {
-                    int16_t sLeft = 0;
-                    int16_t sRight = 0;
-
-                    if (!(flags & AUDCLNT_BUFFERFLAGS_SILENT) && pData != nullptr) {
-                        if (isFloat) {
-                            const float* fData = reinterpret_cast<const float*>(pData);
-                            float l = (channels >= 2) ? fData[frame * channels] : fData[frame];
-                            float r = (channels >= 2) ? fData[frame * channels + 1] : l;
-                            sLeft = static_cast<int16_t>((std::clamp)(l, -1.0f, 1.0f) * 32767.0f);
-                            sRight = static_cast<int16_t>((std::clamp)(r, -1.0f, 1.0f) * 32767.0f);
-                        }
-                        else if (mixFormat->wBitsPerSample == 16) {
-                            const int16_t* iData = reinterpret_cast<const int16_t*>(pData);
-                            sLeft = (channels >= 2) ? iData[frame * channels] : iData[frame];
-                            sRight = (channels >= 2) ? iData[frame * channels + 1] : sLeft;
-                        }
-                    }
+                    int16_t sLeft = (flags & AUDCLNT_BUFFERFLAGS_SILENT || !pData) ? 0 : pcmSamples[frame * 2];
+                    int16_t sRight = (flags & AUDCLNT_BUFFERFLAGS_SILENT || !pData) ? 0 : pcmSamples[frame * 2 + 1];
 
                     if (m_available + 2 <= MAX_BUFFER_SAMPLES) {
                         m_ringBuffer[m_writePos] = sLeft;
