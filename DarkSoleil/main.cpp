@@ -7,6 +7,7 @@
 #include <string>
 
 static std::atomic<bool> g_exitRequested{ false };
+static AudioCapture* g_audioPtr = nullptr;
 
 void SetColor(WORD color) {
     SetConsoleTextAttribute(GetStdHandle(STD_OUTPUT_HANDLE), color);
@@ -17,7 +18,11 @@ BOOL WINAPI ConsoleHandler(DWORD ctrlType) {
         SetColor(14);
         std::cout << "\n  [!] Завершение работы DarkSoleil, освобождение ресурсов...\n";
         SetColor(7);
+        if (g_audioPtr) {
+            g_audioPtr->RestoreSpeakers();
+        }
         g_exitRequested.store(true);
+        Sleep(300); // Даём основному потоку время корректно закрыть USB и Bluetooth
         return TRUE;
     }
     return FALSE;
@@ -25,7 +30,7 @@ BOOL WINAPI ConsoleHandler(DWORD ctrlType) {
 
 void PrintBanner() {
     system("cls");
-    SetColor(12); // Красный акцент
+    SetColor(12);
     std::cout << "  ==========================================================\n";
     std::cout << "     DARKSOLEIL // DIRECT A2DP STEREO BRIDGE (USER-MODE)    \n";
     std::cout << "  ==========================================================\n";
@@ -52,12 +57,14 @@ int main() {
     }
 
     AudioCapture audio;
+    g_audioPtr = &audio;
     BtCore bt(usb, audio);
 
     if (!bt.InitializeChip()) {
         SetColor(12);
         std::cerr << "  [ERR] Сбой инициализации Bluetooth-контроллера.\n";
         SetColor(7);
+        g_audioPtr = nullptr;
         system("pause");
         return 1;
     }
@@ -90,7 +97,10 @@ int main() {
             std::cout << "      Нажмите [R] для повторного поиска или [Q] для выхода > ";
             char retry = 'R';
             std::cin >> retry;
-            if (retry == 'q' || retry == 'Q') return 0;
+            if (retry == 'q' || retry == 'Q') {
+                g_audioPtr = nullptr;
+                return 0;
+            }
             continue;
         }
 
@@ -130,6 +140,7 @@ int main() {
         SetColor(12);
         std::cerr << "  [ERR] Не удалось установить A2DP-соединение.\n";
         SetColor(7);
+        g_audioPtr = nullptr;
         system("pause");
         return 1;
     }
@@ -139,7 +150,6 @@ int main() {
         std::cerr << "  [WARN] Захват звука не запустился, но соединение с наушниками удержано!\n";
         SetColor(7);
     }
-
 
     bt.StartAudioStream();
     SetColor(10);
@@ -156,6 +166,7 @@ int main() {
     audio.Stop();
     bt.Disconnect();
     usb.Close();
+    g_audioPtr = nullptr;
 
     std::cout << "  [OK] Все ресурсы безопасно освобождены.\n";
     return 0;

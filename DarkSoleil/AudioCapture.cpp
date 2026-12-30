@@ -9,6 +9,7 @@
 #include "AudioCapture.h"
 #include <mmdeviceapi.h>
 #include <endpointvolume.h>
+#include <functiondiscoverykeys_devpkey.h>
 #include <iostream>
 #include <algorithm>
 #include <atomic>
@@ -17,7 +18,29 @@
 #include <string>
 #include <vector>
 
+// Скрытый системный COM-интерфейс Windows для переключения устройства воспроизведения по умолчанию
+interface DECLSPEC_UUID("f8679f50-850a-41cf-9c72-430f290290c8")
+IPolicyConfig : public IUnknown{
+public:
+    virtual HRESULT STDMETHODCALLTYPE GetMixFormat(PCWSTR, WAVEFORMATEX**) = 0;
+    virtual HRESULT STDMETHODCALLTYPE GetDeviceFormat(PCWSTR, INT, WAVEFORMATEX**) = 0;
+    virtual HRESULT STDMETHODCALLTYPE ResetDeviceFormat(PCWSTR) = 0;
+    virtual HRESULT STDMETHODCALLTYPE SetDeviceFormat(PCWSTR, WAVEFORMATEX*, WAVEFORMATEX*) = 0;
+    virtual HRESULT STDMETHODCALLTYPE GetProcessingPeriod(PCWSTR, INT, PINT64, PINT64) = 0;
+    virtual HRESULT STDMETHODCALLTYPE SetProcessingPeriod(PCWSTR, PINT64) = 0;
+    virtual HRESULT STDMETHODCALLTYPE GetShareMode(PCWSTR, struct DeviceShareMode*) = 0;
+    virtual HRESULT STDMETHODCALLTYPE SetShareMode(PCWSTR, struct DeviceShareMode*) = 0;
+    virtual HRESULT STDMETHODCALLTYPE GetPropertyValue(PCWSTR, BOOL, const PROPERTYKEY&, PROPVARIANT*) = 0;
+    virtual HRESULT STDMETHODCALLTYPE SetPropertyValue(PCWSTR, BOOL, const PROPERTYKEY&, PROPVARIANT*) = 0;
+    virtual HRESULT STDMETHODCALLTYPE SetDefaultEndpoint(PCWSTR wszDeviceId, ERole role) = 0;
+    virtual HRESULT STDMETHODCALLTYPE SetEndpointVisibility(PCWSTR, INT) = 0;
+};
+
+class DECLSPEC_UUID("870af99c-171d-4f9e-af0d-e63df40c2bc9") CPolicyConfigClient;
+
 namespace {
+
+    static std::wstring g_savedDefaultRenderId;
 
     template <typename T>
     void SafeRelease(T*& ptr) {
@@ -27,44 +50,107 @@ namespace {
         }
     }
 
+    bool SetDefaultPlaybackDevice(const std::wstring& deviceId) {
+        if (deviceId.empty()) return false;
+        IPolicyConfig* pPolicyConfig = nullptr;
+        HRESULT hr = CoCreateInstance(__uuidof(CPolicyConfigClient), nullptr, CLSCTX_ALL,
+            __uuidof(IPolicyConfig), reinterpret_cast<void**>(&pPolicyConfig));
+        if (FAILED(hr) || !pPolicyConfig) return false;
+
+        pPolicyConfig->SetDefaultEndpoint(deviceId.c_str(), eConsole);
+        pPolicyConfig->SetDefaultEndpoint(deviceId.c_str(), eMultimedia);
+        pPolicyConfig->SetDefaultEndpoint(deviceId.c_str(), eCommunications);
+        pPolicyConfig->Release();
+        return true;
+    }
+
+    void SwitchToVirtualCable() {
+        HRESULT hrCo = CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED);
+        bool didInit = SUCCEEDED(hrCo);
+
+        IMMDeviceEnumerator* enumerator = nullptr;
+        IMMDevice* defaultDev = nullptr;
+        IMMDeviceCollection* collection = nullptr;
+
+        if (SUCCEEDED(CoCreateInstance(__uuidof(MMDeviceEnumerator), nullptr, CLSCTX_ALL,
+            __uuidof(IMMDeviceEnumerator), reinterpret_cast<void**>(&enumerator)))) {
+
+            // Запоминаем текущее устройство вывода по умолчанию (например, Realtek)
+            if (SUCCEEDED(enumerator->GetDefaultAudioEndpoint(eRender, eMultimedia, &defaultDev)) && defaultDev) {
+                LPWSTR idStr = nullptr;
+                if (SUCCEEDED(defaultDev->GetId(&idStr)) && idStr) {
+                    g_savedDefaultRenderId = idStr;
+                    CoTaskMemFree(idStr);
+                }
+                SafeRelease(defaultDev);
+            }
+
+            // Ищем CABLE Input среди устройств воспроизведения и переключаем вывод на него
+            if (SUCCEEDED(enumerator->EnumAudioEndpoints(eRender, DEVICE_STATE_ACTIVE, &collection)) && collection) {
+                UINT count = 0;
+                collection->GetCount(&count);
+                for (UINT i = 0; i < count; ++i) {
+                    IMMDevice* dev = nullptr;
+                    if (SUCCEEDED(collection->Item(i, &dev)) && dev) {
+                        IPropertyStore* props = nullptr;
+                        if (SUCCEEDED(dev->OpenPropertyStore(STGM_READ, &props)) && props) {
+                            PROPVARIANT varName;
+                            PropVariantInit(&varName);
+                            if (SUCCEEDED(props->GetValue(PKEY_Device_FriendlyName, &varName)) && varName.vt == VT_LPWSTR) {
+                                std::wstring name = varName.pwszVal;
+                                if (name.find(L"CABLE Input") != std::wstring::npos) {
+                                    LPWSTR cableId = nullptr;
+                                    if (SUCCEEDED(dev->GetId(&cableId)) && cableId) {
+                                        if (g_savedDefaultRenderId != cableId && SetDefaultPlaybackDevice(cableId)) {
+                                            std::cout << "  [AUDIO] Вывод звука Windows переключён на CABLE Input.\n";
+                                        }
+                                        CoTaskMemFree(cableId);
+                                    }
+                                    PropVariantClear(&varName);
+                                    SafeRelease(props);
+                                    SafeRelease(dev);
+                                    break;
+                                }
+                            }
+                            PropVariantClear(&varName);
+                            SafeRelease(props);
+                        }
+                        SafeRelease(dev);
+                    }
+                }
+                SafeRelease(collection);
+            }
+            SafeRelease(enumerator);
+        }
+
+        if (didInit) CoUninitialize();
+    }
+
+    void RestoreDefaultPlaybackDevice() {
+        if (g_savedDefaultRenderId.empty()) return;
+        HRESULT hrCo = CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED);
+        bool didInit = SUCCEEDED(hrCo);
+
+        if (SetDefaultPlaybackDevice(g_savedDefaultRenderId)) {
+            std::cout << "  [AUDIO] Вывод звука Windows возвращён на динамики.\n";
+        }
+        g_savedDefaultRenderId.clear();
+
+        if (didInit) CoUninitialize();
+    }
+
     struct CaptureSink {
         AudioCapture* owner = nullptr;
-        ma_data_converter converter{};
-        bool hasConverter = false;
         std::atomic<uint64_t> activeFrames{ 0 };
-        std::atomic<uint64_t> totalCallbacks{ 0 };
         std::atomic<int16_t> lastPeak{ 0 };
     };
 
     void OnAudio(ma_device* pDevice, void* /*pOutput*/, const void* pInput, ma_uint32 frameCount) {
         auto* sink = static_cast<CaptureSink*>(pDevice->pUserData);
-        if (!sink || !sink->owner) return;
+        if (!sink || !sink->owner || !pInput || frameCount == 0) return;
 
-        sink->totalCallbacks.fetch_add(1, std::memory_order_relaxed);
-        if (!pInput || frameCount == 0) return;
-
-        std::vector<int16_t> converted;
-        const int16_t* samples = nullptr;
-        size_t totalSamples = 0;
-
-        if (sink->hasConverter) {
-            ma_uint64 outFrames = 0;
-            ma_data_converter_get_expected_output_frame_count(&sink->converter, frameCount, &outFrames);
-            outFrames += 16;
-            converted.resize(static_cast<size_t>(outFrames) * 2);
-            ma_uint64 inCount = frameCount;
-            ma_uint64 outCount = outFrames;
-            if (ma_data_converter_process_pcm_frames(&sink->converter, pInput, &inCount, converted.data(), &outCount) == MA_SUCCESS) {
-                samples = converted.data();
-                totalSamples = static_cast<size_t>(outCount) * 2;
-            }
-        }
-        else {
-            samples = static_cast<const int16_t*>(pInput);
-            totalSamples = static_cast<size_t>(frameCount) * 2;
-        }
-
-        if (!samples || totalSamples == 0) return;
+        const auto* samples = static_cast<const int16_t*>(pInput);
+        const size_t totalSamples = static_cast<size_t>(frameCount) * 2;
 
         int16_t peak = 0;
         for (size_t i = 0; i < totalSamples; ++i) {
@@ -73,7 +159,7 @@ namespace {
         }
 
         if (peak > 8) {
-            sink->activeFrames.fetch_add(totalSamples / 2, std::memory_order_relaxed);
+            sink->activeFrames.fetch_add(frameCount, std::memory_order_relaxed);
             int16_t prev = sink->lastPeak.load(std::memory_order_relaxed);
             while (peak > prev && !sink->lastPeak.compare_exchange_weak(prev, peak, std::memory_order_relaxed)) {}
         }
@@ -81,7 +167,7 @@ namespace {
         sink->owner->PushSamples(samples, totalSamples);
     }
 
-    bool TryGetMasterVolume(float& outScalar, bool& outMuted) {
+    bool TryGetMasterVolume(float& outScalar) {
         HRESULT hrCo = CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED);
         bool didInit = SUCCEEDED(hrCo);
 
@@ -95,11 +181,8 @@ namespace {
             if (SUCCEEDED(enumerator->GetDefaultAudioEndpoint(eRender, eMultimedia, &device))) {
                 if (SUCCEEDED(device->Activate(__uuidof(IAudioEndpointVolume), CLSCTX_ALL,
                     nullptr, reinterpret_cast<void**>(&endpoint)))) {
-                    BOOL muted = FALSE;
                     float level = 1.0f;
-                    if (SUCCEEDED(endpoint->GetMute(&muted)) &&
-                        SUCCEEDED(endpoint->GetMasterVolumeLevelScalar(&level))) {
-                        outMuted = (muted != FALSE);
+                    if (SUCCEEDED(endpoint->GetMasterVolumeLevelScalar(&level))) {
                         outScalar = level;
                         ok = true;
                     }
@@ -114,34 +197,7 @@ namespace {
         return ok;
     }
 
-    bool SetMasterMute(bool mute) {
-        HRESULT hrCo = CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED);
-        bool didInit = SUCCEEDED(hrCo);
-
-        IMMDeviceEnumerator* enumerator = nullptr;
-        IMMDevice* device = nullptr;
-        IAudioEndpointVolume* endpoint = nullptr;
-        bool ok = false;
-
-        if (SUCCEEDED(CoCreateInstance(__uuidof(MMDeviceEnumerator), nullptr, CLSCTX_ALL,
-            __uuidof(IMMDeviceEnumerator), reinterpret_cast<void**>(&enumerator)))) {
-            if (SUCCEEDED(enumerator->GetDefaultAudioEndpoint(eRender, eMultimedia, &device))) {
-                if (SUCCEEDED(device->Activate(__uuidof(IAudioEndpointVolume), CLSCTX_ALL,
-                    nullptr, reinterpret_cast<void**>(&endpoint)))) {
-                    ok = SUCCEEDED(endpoint->SetMute(mute ? TRUE : FALSE, nullptr));
-                }
-            }
-        }
-
-        SafeRelease(endpoint);
-        SafeRelease(device);
-        SafeRelease(enumerator);
-        if (didInit) CoUninitialize();
-        return ok;
-    }
-
 } // namespace
-
 AudioCapture::AudioCapture() {
     m_ringBuffer.resize(MAX_BUFFER_SAMPLES, 0);
 }
@@ -167,6 +223,7 @@ void AudioCapture::PushSamples(const int16_t* samples, size_t count) {
         ++m_available;
     }
 }
+
 bool AudioCapture::Start() {
     if (m_running.load()) return true;
 
@@ -184,7 +241,7 @@ bool AudioCapture::Start() {
     }
 
     if (!m_initOk.load()) {
-        std::cerr << "  [WARN] Захват звука не запустился, но соединение с наушниками сохранено.\n";
+        std::cerr << "  [WARN] Захват звука не запустился, но соединение с наушниками удержано!\n";
         return false;
     }
     return true;
@@ -196,6 +253,7 @@ void AudioCapture::Stop() {
             m_captureThread.join();
         }
     }
+    RestoreDefaultPlaybackDevice();
 }
 
 size_t AudioCapture::PopSamples(std::vector<int16_t>& outSamples, size_t maxSamples) {
@@ -211,135 +269,89 @@ size_t AudioCapture::PopSamples(std::vector<int16_t>& outSamples, size_t maxSamp
     return toRead;
 }
 
-void AudioCapture::MuteSpeakers() {
-    if (m_speakersMutedByUs.load()) return;
-
-    float level = 1.0f;
-    bool alreadyMuted = false;
-    if (!TryGetMasterVolume(level, alreadyMuted)) return;
-
-    m_savedSystemMute.store(alreadyMuted);
-    if (!alreadyMuted && SetMasterMute(true)) {
-        m_speakersMutedByUs.store(true);
-        std::cout << "  [VOL] Динамики ПК приглушены на время работы DarkSoleil.\n";
-    }
-}
-
+void AudioCapture::MuteSpeakers() {}
 void AudioCapture::RestoreSpeakers() {
-    if (!m_speakersMutedByUs.exchange(false)) return;
-    if (!m_savedSystemMute.load()) {
-        SetMasterMute(false);
-        std::cout << "  [VOL] Звук динамиков ПК восстановлен.\n";
-    }
+    RestoreDefaultPlaybackDevice();
 }
-
 void AudioCapture::CaptureLoop() {
-    const ma_backend backends[] = { ma_backend_wasapi };
+    // Автоматически переключаем звук Windows на CABLE Input
+    SwitchToVirtualCable();
+
     ma_context context{};
-    if (ma_context_init(backends, 1, nullptr, &context) != MA_SUCCESS) {
-        std::cerr << "  [AUDIO] Не удалось инициализировать WASAPI.\n";
+    if (ma_context_init(nullptr, 0, nullptr, &context) != MA_SUCCESS) {
+        std::cerr << "  [AUDIO] Не удалось инициализировать аудиоконтекст.\n";
+        RestoreDefaultPlaybackDevice();
         m_initDone.store(true);
         return;
     }
 
-    ma_device_info* pPlaybackInfos = nullptr;
-    ma_uint32 playbackCount = 0;
-    if (ma_context_get_devices(&context, &pPlaybackInfos, &playbackCount, nullptr, nullptr) != MA_SUCCESS || playbackCount == 0) {
-        std::cerr << "  [AUDIO] Устройства воспроизведения не найдены.\n";
+    ma_device_info* pCaptureInfos = nullptr;
+    ma_uint32 captureCount = 0;
+    if (ma_context_get_devices(&context, nullptr, nullptr, &pCaptureInfos, &captureCount) != MA_SUCCESS || captureCount == 0) {
+        std::cerr << "  [AUDIO] Устройства захвата не найдены.\n";
         ma_context_uninit(&context);
+        RestoreDefaultPlaybackDevice();
         m_initDone.store(true);
         return;
     }
 
-    struct OutputInfo {
-        ma_device_id id;
-        std::string name;
-        bool isDefault;
-    };
-    std::vector<OutputInfo> outputs;
-    size_t defaultIdx = 0;
-    for (ma_uint32 i = 0; i < playbackCount; ++i) {
-        OutputInfo info{ pPlaybackInfos[i].id, pPlaybackInfos[i].name, pPlaybackInfos[i].isDefault != MA_FALSE };
-        if (info.isDefault) defaultIdx = outputs.size();
-        outputs.push_back(std::move(info));
+    int cableIdx = -1;
+    for (ma_uint32 i = 0; i < captureCount; ++i) {
+        std::string devName = pCaptureInfos[i].name;
+        if (devName.find("CABLE Output") != std::string::npos || devName.find("VB-Audio") != std::string::npos) {
+            cableIdx = static_cast<int>(i);
+            break;
+        }
+    }
+
+    if (cableIdx < 0) {
+        std::cerr << "  [AUDIO] Виртуальный кабель 'CABLE Output' не найден! Перезагрузите ПК после установки VB-Cable.\n";
+        ma_context_uninit(&context);
+        RestoreDefaultPlaybackDevice();
+        m_initDone.store(true);
+        return;
     }
 
     CaptureSink sink{};
     sink.owner = this;
 
+    ma_device_config config = ma_device_config_init(ma_device_type_capture);
+    config.capture.pDeviceID = &pCaptureInfos[cableIdx].id;
+    config.capture.format = ma_format_s16;
+    config.capture.channels = 2;
+    config.sampleRate = 44100;
+    config.dataCallback = OnAudio;
+    config.pUserData = &sink;
+
     ma_device device{};
-    bool deviceOpen = false;
-    size_t currentIdx = defaultIdx;
-
-    auto openDevice = [&](size_t i) -> bool {
-        if (sink.hasConverter) {
-            ma_data_converter_uninit(&sink.converter, nullptr);
-            sink.hasConverter = false;
-        }
-
-        ma_device_config config = ma_device_config_init(ma_device_type_loopback);
-        if (!outputs[i].isDefault) {
-            config.playback.pDeviceID = &outputs[i].id;
-        }
-
-        config.capture.format = ma_format_unknown;
-        config.capture.channels = 0;
-        config.sampleRate = 0;
-        config.dataCallback = OnAudio;
-        config.pUserData = &sink;
-
-        ma_result result = ma_device_init(&context, &config, &device);
-        if (result != MA_SUCCESS) {
-            std::cerr << "  [AUDIO] Не открылось: " << outputs[i].name << " (" << ma_result_description(result) << ")\n";
-            return false;
-        }
-
-        ma_data_converter_config convCfg = ma_data_converter_config_init(
-            device.capture.format, ma_format_s16,
-            device.capture.channels, 2,
-            device.sampleRate, 44100
-        );
-        if (ma_data_converter_init(&convCfg, nullptr, &sink.converter) == MA_SUCCESS) {
-            sink.hasConverter = true;
-        }
-
-        if (ma_device_start(&device) != MA_SUCCESS) {
-            ma_device_uninit(&device);
-            return false;
-        }
-        std::cout << "  [AUDIO] Слушаю устройство: " << outputs[i].name
-            << " (" << device.sampleRate << " Гц -> 44100 Гц)\n";
-        return true;
-        };
-
-    for (size_t attempt = 0; attempt < outputs.size(); ++attempt) {
-        const size_t idx = (defaultIdx + attempt) % outputs.size();
-        if (openDevice(idx)) {
-            currentIdx = idx;
-            deviceOpen = true;
-            break;
-        }
-    }
-
-    if (!deviceOpen) {
+    ma_result result = ma_device_init(&context, &config, &device);
+    if (result != MA_SUCCESS) {
+        std::cerr << "  [AUDIO] Ошибка открытия CABLE Output: " << ma_result_description(result) << "\n";
         ma_context_uninit(&context);
+        RestoreDefaultPlaybackDevice();
         m_initDone.store(true);
         return;
     }
 
+    if (ma_device_start(&device) != MA_SUCCESS) {
+        ma_device_uninit(&device);
+        ma_context_uninit(&context);
+        RestoreDefaultPlaybackDevice();
+        m_initDone.store(true);
+        return;
+    }
+
+    std::cout << "  [AUDIO] Захват через виртуальный кабель запущен (44100 Гц Stereo)!\n";
     m_initOk.store(true);
     m_initDone.store(true);
 
-    bool everHeardAudio = false;
-    auto lastSignalTime = std::chrono::steady_clock::now();
     auto lastLogTime = std::chrono::steady_clock::now();
 
     while (m_running.load()) {
         Sleep(100);
 
         float level = 1.0f;
-        bool muted = false;
-        if (TryGetMasterVolume(level, muted)) {
+        if (TryGetMasterVolume(level)) {
             m_volumeScale.store(level, std::memory_order_relaxed);
         }
 
@@ -347,36 +359,13 @@ void AudioCapture::CaptureLoop() {
         const uint64_t frames = sink.activeFrames.exchange(0, std::memory_order_relaxed);
         const int16_t peak = sink.lastPeak.exchange(0, std::memory_order_relaxed);
 
-        if (frames > 0) {
-            lastSignalTime = now;
-            if (!everHeardAudio) {
-                everHeardAudio = true;
-                std::cout << "  [AUDIO] Сигнал обнаружен (пик: " << peak << " / 32767)! Передаю в наушники.\n";
-                MuteSpeakers();
-            }
-        }
-
         if (std::chrono::duration_cast<std::chrono::seconds>(now - lastLogTime).count() >= 3) {
             lastLogTime = now;
-            std::cout << "  [CAPTURE] Устройство: " << outputs[currentIdx].name
-                << " | Активных сэмплов: " << frames << " | Пик: " << peak << "\n";
-        }
-
-        if (outputs.size() > 1 && std::chrono::duration_cast<std::chrono::seconds>(now - lastSignalTime).count() >= 4) {
-            ma_device_uninit(&device);
-            everHeardAudio = false;
-            lastSignalTime = now;
-            for (size_t step = 1; step <= outputs.size(); ++step) {
-                const size_t nextIdx = (currentIdx + step) % outputs.size();
-                if (openDevice(nextIdx)) {
-                    currentIdx = nextIdx;
-                    break;
-                }
-            }
+            std::cout << "  [CAPTURE] CABLE Output | Активных сэмплов: " << frames << " | Пик: " << peak << "\n";
         }
     }
 
-    RestoreSpeakers();
     ma_device_uninit(&device);
     ma_context_uninit(&context);
+    RestoreDefaultPlaybackDevice();
 }
