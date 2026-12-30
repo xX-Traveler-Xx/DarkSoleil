@@ -49,8 +49,8 @@
     </ClCompile>
   </ItemGroup>
   <ItemGroup>
-    <None Include="..\..\..\..\Desktop\BT.icon">
+    <Image Include="..\..\..\..\Desktop\BT.ico">
       <Filter>Файлы ресурсов</Filter>
-    </None>
+    </Image>
   </ItemGroup>
 </Project>
