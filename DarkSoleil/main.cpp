@@ -135,13 +135,11 @@ int main() {
     }
 
     if (!audio.Start()) {
-        SetColor(12);
-        std::cerr << "  [ERR] Ошибка запуска захвата звука WASAPI.\n";
+        SetColor(14);
+        std::cerr << "  [WARN] Захват звука не запустился, но соединение с наушниками удержано!\n";
         SetColor(7);
-        bt.Disconnect();
-        system("pause");
-        return 1;
     }
+
 
     bt.StartAudioStream();
     SetColor(10);
