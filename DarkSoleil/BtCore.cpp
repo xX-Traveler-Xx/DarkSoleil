@@ -6,6 +6,61 @@
 #include <cstring>
 #include <chrono>
 #include <cmath>
+#include <algorithm>
+#include <mutex>
+#include <timeapi.h>
+#pragma comment(lib, "winmm.lib")
+
+namespace {
+// Состояние канала (в программе один BtCore, поэтому BtCore.h не меняется)
+std::mutex g_txMutex;                       // отправка ACL из двух потоков
+std::atomic<uint16_t> g_aclMtu{ 27 };       // размер ACL-буфера адаптера
+std::atomic<int> g_aclTotal{ 1 };           // всего ACL-буферов
+std::atomic<int> g_aclCredits{ 1 };         // свободных сейчас
+std::atomic<uint16_t> g_peerMediaMtu{ 672 };// L2CAP MTU наушников
+std::atomic<bool> g_readersRun{ false };
+std::thread g_eventThread;
+std::thread g_aclThread;
+
+// Учёт освободившихся буферов (HCI Number Of Completed Packets)
+void TrackCredits(const std::vector<uint8_t>& ev) {
+    if (ev.size() < 3 || ev[0] != 0x13) return;
+    int done = 0;
+    for (size_t i = 0, p = 3; i < ev[2] && p + 3 < ev.size(); ++i, p += 4) {
+        done += ev[p + 2] | (ev[p + 3] << 8);
+    }
+    int cur = g_aclCredits.load();
+    while (!g_aclCredits.compare_exchange_weak(cur, (std::min)(cur + done, g_aclTotal.load()))) {}
+}
+
+// Запоминаем MTU из L2CAP Configure Request для медиаканала
+void TrackPeerMtu(const std::vector<uint8_t>& acl) {
+    if (acl.size() < 16 || acl[8] != 0x04) return;
+    const uint16_t ourCid = acl[12] | (uint16_t(acl[13]) << 8);
+    if (ourCid != 0x0041) return;
+    for (size_t p = 16; p + 1 < acl.size(); p += 2 + acl[p + 1]) {
+        if ((acl[p] & 0x7F) == 0x01 && acl[p + 1] == 2 && p + 3 < acl.size()) {
+            g_peerMediaMtu = uint16_t(acl[p + 2] | (acl[p + 3] << 8));
+        }
+    }
+}
+
+// Закрытие окна/выключение: main.cpp может не успеть, рвём связь сами
+std::atomic<UsbTransport*> g_ctrlUsb{ nullptr };
+std::atomic<uint16_t> g_ctrlHandle{ 0 };
+
+BOOL WINAPI DisconnectOnClose(DWORD type) {
+    if (type == CTRL_CLOSE_EVENT || type == CTRL_LOGOFF_EVENT || type == CTRL_SHUTDOWN_EVENT) {
+        UsbTransport* usb = g_ctrlUsb.load();
+        const uint16_t h = g_ctrlHandle.load();
+        if (usb && h) {
+            const uint8_t cmd[] = { 0x06, 0x04, 0x03, uint8_t(h & 0xFF), uint8_t(h >> 8), 0x13 };
+            usb->SendHciCommand(cmd, sizeof(cmd));
+        }
+    }
+    return FALSE;
+}
+}
 
 std::string BtDeviceInfo::MacToString() const {
     std::ostringstream oss;
@@ -72,6 +127,18 @@ bool BtCore::InitializeChip() {
         std::cerr << "  [!] Чип не ответил на HCI_Reset. Переткните USB-адаптер.\n";
         return false;
     }
+
+    uint8_t readBufSize[] = { 0x05, 0x10, 0x00 };
+    if (!m_usb.SendHciCommand(readBufSize, sizeof(readBufSize)) ||
+        !WaitForCommandComplete(0x1005, ev, 1000) || ev.size() < 11) {
+        std::cerr << "  [!] Адаптер не сообщил размер ACL-буфера.\n";
+        return false;
+    }
+    g_aclMtu = uint16_t(ev[6] | (ev[7] << 8));
+    g_aclTotal = ev[9] | (ev[10] << 8);
+    g_aclCredits = g_aclTotal.load();
+    if (g_aclMtu == 0 || g_aclTotal == 0) return false;
+    std::cout << "  [+] ACL-буфер адаптера: " << g_aclMtu.load() << " байт x " << g_aclTotal.load() << "\n";
 
     uint8_t setEventMask[] = { 0x01, 0x0C, 0x08, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0x3F };
     m_usb.SendHciCommand(setEventMask, sizeof(setEventMask));
@@ -226,27 +293,45 @@ std::vector<BtDeviceInfo> BtCore::ScanDevices(uint8_t durationSeconds) {
 
 bool BtCore::SendL2capPacket(uint16_t cid, const std::vector<uint8_t>& payload) {
     if (!m_connected.load() || m_aclHandle == 0) return false;
+    std::lock_guard<std::mutex> lock(g_txMutex);
 
-    uint16_t l2capLen = uint16_t(payload.size());
-    uint16_t aclTotalLen = l2capLen + 4;
+    const uint16_t l2capLen = uint16_t(payload.size());
+    std::vector<uint8_t> pdu = {
+        uint8_t(l2capLen & 0xFF), uint8_t(l2capLen >> 8),
+        uint8_t(cid & 0xFF), uint8_t(cid >> 8)
+    };
+    pdu.insert(pdu.end(), payload.begin(), payload.end());
 
-    std::vector<uint8_t> packet(4 + aclTotalLen);
-    uint16_t handleFlags = (m_aclHandle & 0x0FFF) | (0x02 << 12);
-    packet[0] = uint8_t(handleFlags & 0xFF);
-    packet[1] = uint8_t((handleFlags >> 8) & 0xFF);
-    packet[2] = uint8_t(aclTotalLen & 0xFF);
-    packet[3] = uint8_t((aclTotalLen >> 8) & 0xFF);
+    // Пакет больше буфера адаптера режем на ACL-фрагменты
+    for (size_t offset = 0; offset < pdu.size(); ) {
+        const uint16_t chunk = uint16_t((std::min)(size_t(g_aclMtu.load()), pdu.size() - offset));
 
-    packet[4] = uint8_t(l2capLen & 0xFF);
-    packet[5] = uint8_t((l2capLen >> 8) & 0xFF);
-    packet[6] = uint8_t(cid & 0xFF);
-    packet[7] = uint8_t((cid >> 8) & 0xFF);
+        // Ждём свободный буфер. Пока нет потока событий, не блокируемся.
+        if (g_readersRun.load()) {
+            const ULONGLONG t0 = GetTickCount64();
+            while (g_aclCredits.load() <= 0) {
+                if (GetTickCount64() - t0 > 1000 || !m_connected.load()) return false;
+                Sleep(1);
+            }
+        }
 
-    if (!payload.empty()) {
-        std::memcpy(&packet[8], payload.data(), payload.size());
+        std::vector<uint8_t> packet(4 + chunk);
+        const uint16_t pb = (offset == 0) ? 0x02 : 0x01; // начало / продолжение
+        const uint16_t handleFlags = uint16_t((m_aclHandle & 0x0FFF) | (pb << 12));
+        packet[0] = uint8_t(handleFlags & 0xFF);
+        packet[1] = uint8_t(handleFlags >> 8);
+        packet[2] = uint8_t(chunk & 0xFF);
+        packet[3] = uint8_t(chunk >> 8);
+        std::memcpy(&packet[4], &pdu[offset], chunk);
+
+        --g_aclCredits;
+        if (!m_usb.SendAclData(packet.data(), uint32_t(packet.size()))) {
+            ++g_aclCredits;
+            return false;
+        }
+        offset += chunk;
     }
-
-    return m_usb.SendAclData(packet.data(), uint16_t(packet.size()));
+    return true;
 }
 
 bool BtCore::ConnectA2DP(const std::array<uint8_t, 6>& targetMac) {
@@ -270,6 +355,7 @@ bool BtCore::ConnectA2DP(const std::array<uint8_t, 6>& targetMac) {
 
     auto handleHciEvent = [&](const std::vector<uint8_t>& ev) {
         if (ev.empty()) return;
+        TrackCredits(ev);
         if (ev[0] == 0x17 && ev.size() >= 8) {
             uint8_t negReply[9] = { 0x0C, 0x04, 0x06 };
             std::memcpy(&negReply[3], &ev[2], 6);
@@ -321,6 +407,11 @@ bool BtCore::ConnectA2DP(const std::array<uint8_t, 6>& targetMac) {
     }
 
     m_connected.store(true);
+    g_aclCredits = g_aclTotal.load();
+    g_peerMediaMtu = 672;
+    g_ctrlUsb = &m_usb;
+    g_ctrlHandle = m_aclHandle;
+    SetConsoleCtrlHandler(DisconnectOnClose, TRUE);
     std::cout << "  [BT] ACL-канал открыт (Handle: 0x" << std::hex << m_aclHandle << std::dec << "). Аутентификация...\n";
 
     uint8_t authCmd[5] = {
@@ -361,6 +452,7 @@ bool BtCore::ConnectA2DP(const std::array<uint8_t, 6>& targetMac) {
             if (m_usb.ReadAclData(acl, 60) && acl.size() >= 9) {
                 uint16_t cid = acl[6] | (uint16_t(acl[7]) << 8);
                 uint8_t code = acl[8];
+                TrackPeerMtu(acl);
 
                 if (cid == 0x0001 && code == 0x04 && acl.size() >= 14) {
                     uint8_t reqId = acl[9];
@@ -373,6 +465,12 @@ bool BtCore::ConnectA2DP(const std::array<uint8_t, 6>& targetMac) {
                     };
                     SendL2capPacket(0x0001, cfgRsp);
                     continue;
+                }
+
+                if (expectedLocalCid == 0x0040 && cid == 0x0040 && code == expectedCode + 1) {
+                    std::cerr << "  [BT] Наушники отклонили AVDTP-команду (signal 0x" << std::hex
+                        << int(acl.size() > 9 ? acl[9] : 0) << std::dec << ").\n";
+                    return false;
                 }
 
                 if (cid == expectedLocalCid && code == expectedCode) {
@@ -459,41 +557,89 @@ bool BtCore::StartAudioStream() {
     if (!m_connected.load() || m_streaming.load()) return false;
     m_sbcEncoder.Reset();
     m_streaming.store(true);
+    g_readersRun = true;
+
+    // События адаптера: свободные буферы и разрыв связи
+    g_eventThread = std::thread([this]() {
+        std::vector<uint8_t> ev;
+        while (g_readersRun.load()) {
+            if (!m_usb.ReadHciEvent(ev, 100)) continue;
+            TrackCredits(ev);
+            if (ev.size() >= 6 && ev[0] == 0x05 && ev[2] == 0x00 &&
+                (ev[3] | (uint16_t(ev[4]) << 8)) == m_aclHandle) {
+                std::cout << "  [BT] Наушники разорвали связь (причина 0x" << std::hex << int(ev[5]) << std::dec << ").\n";
+                g_ctrlHandle = 0;
+                m_connected.store(false);
+            }
+        }
+    });
+
+    // Входящие данные: отвечаем на служебные L2CAP-запросы наушников
+    g_aclThread = std::thread([this]() {
+        std::vector<uint8_t> acl;
+        while (g_readersRun.load()) {
+            if (!m_usb.ReadAclData(acl, 100) || acl.size() < 12) continue;
+            if ((acl[6] | (acl[7] << 8)) != 0x0001) continue;
+            const uint8_t code = acl[8], id = acl[9];
+            if (code == 0x04 && acl.size() >= 14) {          // Configure Request
+                TrackPeerMtu(acl);
+                const uint16_t ourCid = acl[12] | (uint16_t(acl[13]) << 8);
+                const uint16_t peer = (ourCid == 0x0041) ? m_avdtpMediaCid : m_avdtpSignalingCid;
+                SendL2capPacket(0x0001, { 0x05, id, 0x06, 0x00, uint8_t(peer & 0xFF), uint8_t(peer >> 8), 0, 0, 0, 0 });
+            }
+            else if (code == 0x0A && acl.size() >= 14) {     // Information Request
+                SendL2capPacket(0x0001, { 0x0B, id, 0x04, 0x00, acl[12], acl[13], 0x01, 0x00 });
+            }
+            else if (code == 0x08) {                         // Echo Request
+                SendL2capPacket(0x0001, { 0x09, id, 0x00, 0x00 });
+            }
+            else if (code == 0x02 && acl.size() >= 16) {     // Connection Request: отказ (нет такого PSM)
+                SendL2capPacket(0x0001, { 0x03, id, 0x08, 0x00, 0, 0, acl[14], acl[15], 0x02, 0x00, 0, 0 });
+            }
+        }
+    });
+
     m_streamThread = std::thread(&BtCore::AudioStreamLoop, this);
     return true;
 }
 
 void BtCore::AudioStreamLoop() {
-    std::cout << "  [STREAM] Потоковая передача стереозвука в наушники запущена!\n";
+    std::cout << "  [STREAM] Запущена передача аудиопотока в беспроводные наушники!\n";
     uint16_t rtpSeq = 1;
     uint32_t rtpTimestamp = 0;
 
-    constexpr size_t FRAMES_PER_PACKET = 5;
     constexpr size_t SAMPLES_PER_FRAME = 128 * 2;
+    // Столько SBC-кадров, сколько влезает в MTU наушников (не больше 5)
+    const size_t mtu = g_peerMediaMtu.load();
+    const size_t framesPerPacket = (mtu >= 13 + 118) ? (std::min)(size_t(5), (mtu - 13) / 118) : 1;
+    std::cout << "  [STREAM] MTU наушников: " << mtu << ", SBC-кадров в пакете: " << framesPerPacket << "\n";
+
+    const std::chrono::nanoseconds packetTime(framesPerPacket * 128ULL * 1000000000ULL / 44100ULL);
     auto nextPacketTime = std::chrono::steady_clock::now();
-    int logCounter = 0;
+    auto lastReport = nextPacketTime;
+    unsigned sent = 0, failed = 0, failedInRow = 0;
+    int peak = 0;
+    timeBeginPeriod(1);
 
     while (m_streaming.load() && m_connected.load()) {
-        std::vector<int16_t> pcm;
-        size_t got = m_audio.PopSamples(pcm, FRAMES_PER_PACKET * SAMPLES_PER_FRAME);
+        const auto now = std::chrono::steady_clock::now();
+        if (now - lastReport >= std::chrono::seconds(2)) {
+            std::cout << "  [BT-TX] пакетов: " << sent << " (SBC-кадров: " << sent * framesPerPacket
+                << ") | пик: " << peak << " / 32767 | ошибок: " << failed
+                << " | свободно буферов: " << g_aclCredits.load() << "/" << g_aclTotal.load() << "\n";
+            sent = failed = 0;
+            peak = 0;
+            lastReport = now;
+        }
 
-        if (got < FRAMES_PER_PACKET * SAMPLES_PER_FRAME) {
+        std::vector<int16_t> pcm;
+        if (m_audio.PopSamples(pcm, framesPerPacket * SAMPLES_PER_FRAME) == 0) {
             Sleep(2);
             continue;
         }
 
-        if (++logCounter >= 70) {
-            logCounter = 0;
-            int16_t peak = 0;
-            for (int16_t s : pcm) {
-                int16_t val = (s < 0) ? -s : s;
-                if (val > peak) peak = val;
-            }
-            std::cout << "  [AUDIO-LVL] Пик сигнала с Windows: " << peak << " / 32767\n";
-        }
-
         std::vector<uint8_t> mediaPacket;
-        mediaPacket.reserve(13 + FRAMES_PER_PACKET * 118);
+        mediaPacket.reserve(13 + framesPerPacket * 118);
 
         mediaPacket.push_back(0x80);
         mediaPacket.push_back(0x60);
@@ -505,44 +651,57 @@ void BtCore::AudioStreamLoop() {
         mediaPacket.push_back(uint8_t((rtpTimestamp >> 16) & 0xFF));
         mediaPacket.push_back(uint8_t((rtpTimestamp >> 8) & 0xFF));
         mediaPacket.push_back(uint8_t(rtpTimestamp & 0xFF));
-        rtpTimestamp += 128 * FRAMES_PER_PACKET;
+        rtpTimestamp += uint32_t(128 * framesPerPacket);
 
         mediaPacket.push_back(0x00);
         mediaPacket.push_back(0x00);
         mediaPacket.push_back(0x00);
         mediaPacket.push_back(0x01);
 
-        mediaPacket.push_back(uint8_t(FRAMES_PER_PACKET));
+        mediaPacket.push_back(uint8_t(framesPerPacket));
 
-        for (size_t f = 0; f < FRAMES_PER_PACKET; ++f) {
+        for (size_t f = 0; f < framesPerPacket; ++f) {
             auto sbcFrame = m_sbcEncoder.EncodeFrame(&pcm[f * SAMPLES_PER_FRAME]);
             mediaPacket.insert(mediaPacket.end(), sbcFrame.begin(), sbcFrame.end());
         }
 
-        if (!SendL2capPacket(m_avdtpMediaCid, mediaPacket)) {
-            std::cerr << "  [STREAM] Ошибка отправки аудиопакета.\n";
-            m_connected.store(false);
-            break;
-        }
-
-        nextPacketTime += std::chrono::microseconds(14512);
-        auto now = std::chrono::steady_clock::now();
-        if (nextPacketTime > now) {
-            std::this_thread::sleep_until(nextPacketTime);
+        if (SendL2capPacket(m_avdtpMediaCid, mediaPacket)) {
+            ++sent;
+            failedInRow = 0;
+            for (int16_t v : pcm) peak = (std::max)(peak, std::abs(int(v)));
         }
         else {
-            nextPacketTime = now;
+            ++failed;
+            if (++failedInRow >= 5) {
+                std::cerr << "  [STREAM] Ошибка отправки аудиопакета.\n";
+                m_connected.store(false);
+                break;
+            }
+        }
+
+        nextPacketTime += packetTime;
+        const auto after = std::chrono::steady_clock::now();
+        if (nextPacketTime > after) {
+            std::this_thread::sleep_until(nextPacketTime);
+        }
+        else if (after - nextPacketTime > std::chrono::milliseconds(100)) {
+            nextPacketTime = after;
         }
     }
+    timeEndPeriod(1);
 }
 
 void BtCore::Disconnect() {
-    if (m_streaming.exchange(false)) {
-        if (m_streamThread.joinable()) {
-            m_streamThread.join();
-        }
-    }
-    if (m_connected.exchange(false) && m_aclHandle != 0 && m_usb.IsOpen()) {
+    m_streaming.store(false);
+    if (m_streamThread.joinable()) m_streamThread.join();
+    g_readersRun = false;
+    if (g_eventThread.joinable()) g_eventThread.join();
+    if (g_aclThread.joinable()) g_aclThread.join();
+
+    SetConsoleCtrlHandler(DisconnectOnClose, FALSE);
+    const bool linkAlive = g_ctrlHandle.exchange(0) != 0;
+    m_connected.store(false);
+    if (linkAlive && m_aclHandle != 0 && m_usb.IsOpen()) {
         std::cout << "  [BT] Разрыв соединения с наушниками...\n";
         std::vector<uint8_t> discCmd = {
             0x06, 0x04, 0x03,
