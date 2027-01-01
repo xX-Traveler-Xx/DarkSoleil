@@ -23,3 +23,17 @@ The original code and architecture of DarkSoleil are licensed under CC BY-NC-ND 
 1. SBC Encoder (`SbcEncoder.cpp` / `SbcEncoder.h`): Derived from Android Bluedroid / BTstack, Copyright (C) 1999-2012 Broadcom Corporation, licensed under the Apache License, Version 2.0 (http://apache.org).
 2. aptX / aptX HD Encoder (`openaptx.c` / `openaptx.h`): Derived from libopenaptx, licensed under the GNU Lesser General Public License v2.1 (LGPL-2.1). See `openaptx_LICENSE.txt` for full license terms.
 3. Optional AAC Support: Linked against Fraunhofer FDK AAC (`fdk-aac`) only when manually enabled by the user at build time, subject to the FDK AAC Software License.
+
+---
+
+ОТКАЗ ОТ ОТВЕТСТВЕННОСТИ И ИЗМЕНЁННЫЕ ВЕРСИИ:
+
+Данное программное обеспечение предоставляется «как есть», без каких-либо гарантий. Оригинальный автор (xX-Traveler-Xx) несёт ответственность только за официальную неизменённую версию DarkSoleil. Если какая-либо часть исходного кода, конфигурации или сторонних компонентов была изменена, пересобрана или модифицирована третьими лицами, полученное ПО больше не относится к оригинальному автору и не поддерживается им, а автор не несёт никакой ответственности за его работу, законность или последствия использования. Напоминаем, что распространение изменённых версий DarkSoleil запрещено условиями лицензии CC BY-NC-ND 4.0.
+
+СТОРОННИЕ КОМПОНЕНТЫ:
+
+Оригинальный код и архитектура DarkSoleil лицензированы под CC BY-NC-ND 4.0, как указано выше. Следующие сторонние компоненты, включённые или опционально подключаемые в этом репозитории, остаются под действием своих собственных лицензий:
+
+1. Кодек SBC (`SbcEncoder.cpp` / `SbcEncoder.h`): основан на Android Bluedroid / BTstack, Copyright (C) 1999–2012 Broadcom Corporation, распространяется под лицензией Apache License, Version 2.0 (http://apache.org).
+2. Кодек aptX / aptX HD (`openaptx.c` / `openaptx.h`): основан на libopenaptx, распространяется под лицензией GNU Lesser General Public License v2.1 (LGPL-2.1). Полный текст лицензии приведён в файле `openaptx_LICENSE.txt`.
+3. Опциональная поддержка AAC: подключается к библиотеке Fraunhofer FDK AAC (`fdk-aac`) 
