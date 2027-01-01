@@ -13,7 +13,7 @@
 #pragma comment(lib, "winmm.lib")
 
 // Отладочная статистика (пакеты, пик): 0 - выключена, 1 - включена
-#define DS_SHOW_STATS 0
+#define DS_SHOW_STATS 1
 
 namespace {
 // Состояние канала (в программе один BtCore, поэтому BtCore.h не меняется)
