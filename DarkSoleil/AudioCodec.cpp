@@ -235,7 +235,6 @@ bool ParseCapabilities(const std::vector<uint8_t>& r, uint8_t seid, CodecChoice&
             return true;
         }
         if (codec == CODEC_AAC && n >= 6) {
-            return false;   // тест: AAC выключен
             // MPEG-2/4 AAC LC, 44100 √ц, 2 канала
             const uint8_t object = (info[0] & 0x80) ? 0x80 : uint8_t(info[0] & 0x40);
             if (!object || !(info[1] & 0x01) || !(info[2] & 0x04)) return false;
