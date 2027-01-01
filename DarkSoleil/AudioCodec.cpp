@@ -300,10 +300,10 @@ bool AudioEncoder::Init(CodecType type, size_t mtu, uint32_t bitrate) {
         if (mtu < 128) return false;
         // Ќаибольший из битрейтов энкодера, при котором кадр помещаетс€ в пакет
         const uint32_t fit = uint32_t((mtu - 12 - 16) * 8 * 44100 / AAC_FRAME);
-        const uint32_t limit = (std::min)(bitrate, fit);
         uint32_t bytesPerSecond = 0;
         for (uint32_t candidate : { 24000u, 20000u, 16000u, 12000u }) {
-            if (candidate * 8 <= limit) { bytesPerSecond = candidate; break; }
+            //  адры энкодера Windows разного размера: оставл€ем запас 15% до MTU
+            if (candidate * 8 <= bitrate && candidate * 8 <= fit * 85 / 100) { bytesPerSecond = candidate; break; }
         }
         if (bytesPerSecond == 0) return false;
 
@@ -366,7 +366,11 @@ bool AudioEncoder::BuildPacket(const int16_t* pcm, std::vector<uint8_t>& packet)
             RtpHeader(packet);
             AppendLatm(packet, m_aac->frames.front());
             m_aac->frames.pop_front();
-            if (packet.size() > m_mtu) packet.clear();   // не влезает в MTU наушников - пропуск
+            if (packet.size() > m_mtu) {   // не влезает в MTU наушников - пропуск
+                std::cout << "  [CODEC]  адр AAC " << packet.size() << " байт больше MTU "
+                    << m_mtu << ", пропущен.\n";
+                packet.clear();
+            }
         }
         return true;
     }

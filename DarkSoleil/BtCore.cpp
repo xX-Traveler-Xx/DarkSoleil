@@ -610,13 +610,21 @@ bool BtCore::SendL2capPacket(uint16_t cid, const std::vector<uint8_t>& payload) 
 
     // Пакет больше буфера адаптера режем на ACL-фрагменты
     for (size_t offset = 0; offset < pdu.size(); ) {
-        const uint16_t chunk = uint16_t((std::min)(size_t(g_aclMtu.load()), pdu.size() - offset));
+        uint16_t chunk = uint16_t((std::min)(size_t(g_aclMtu.load()), pdu.size() - offset));
+        // USB-передача длиной, кратной 64, не заканчивается коротким пакетом, а пустой (ZLP)
+        // мы не шлём. Отдаём на байт меньше, остаток уйдёт следующим фрагментом
+        if (chunk > 1 && (chunk + 4) % 64 == 0) --chunk;
 
         // Ждём свободный буфер. Пока нет потока событий, не блокируемся.
         if (g_readersRun.load()) {
             const ULONGLONG t0 = GetTickCount64();
             while (g_aclCredits.load() <= 0) {
-                if (GetTickCount64() - t0 > 1000 || !m_connected.load()) return false;
+                if (!m_connected.load()) return false;
+                if (GetTickCount64() - t0 > 1000) {
+                    std::cerr << "  [USB] Адаптер 1 с не освобождает ACL-буферы (пакет "
+                        << pdu.size() << " байт).\n";
+                    return false;
+                }
                 Sleep(1);
             }
         }
@@ -632,7 +640,10 @@ bool BtCore::SendL2capPacket(uint16_t cid, const std::vector<uint8_t>& payload) 
 
         --g_aclCredits;
         if (!m_usb.SendAclData(packet.data(), uint32_t(packet.size()))) {
+            const DWORD error = GetLastError();
             ++g_aclCredits;
+            std::cerr << "  [USB] Ошибка записи ACL " << packet.size() << " байт, код Windows "
+                << error << ".\n";
             return false;
         }
         offset += chunk;

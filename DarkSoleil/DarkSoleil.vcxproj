@@ -148,7 +148,6 @@
     <ClInclude Include="BtCore.h" />
     <ClInclude Include="miniaudio.h" />
     <ClInclude Include="resource.h" />
-    <ClInclude Include="resource1.h" />
     <ClInclude Include="SbcEncoder.h" />
     <ClInclude Include="UsbTransport.h" />
   </ItemGroup>

@@ -114,3 +114,12 @@ DarkSoleil — это консольная программа на C++ для Wi
 • Собственный стек Bluetooth A2DP (BtCore.cpp): Программа сама сканирует эфир, сопрягается с наушниками, открывает каналы L2CAP и AVDTP, а затем отправляет закодированные SBC-кадры по протоколу RTP.
 • Консольный интерфейс (main.cpp): Управляет запуском, позволяет выбрать наушники из списка найденных устройств, сохраняет MAC-адрес выбранного устройства в файл DarkSoleil.cfg для быстрого переподключения и возвращает звук Windows на обычные динамики при выходе.
 
+
+https://github.com/xX-Traveler-Xx/DarkSoleil/blob/main/DarkSoleil/AudioCapture.cpp
+https://github.com/xX-Traveler-Xx/DarkSoleil/blob/main/DarkSoleil/AudioCapture.h
+https://github.com/xX-Traveler-Xx/DarkSoleil/blob/main/DarkSoleil/BtCore.cpp
+https://github.com/xX-Traveler-Xx/DarkSoleil/blob/main/DarkSoleil/BtCore.h
+https://github.com/xX-Traveler-Xx/DarkSoleil/blob/main/DarkSoleil/SbcEncoder.cpp
+https://github.com/xX-Traveler-Xx/DarkSoleil/blob/main/DarkSoleil/SbcEncoder.h
+https://github.com/xX-Traveler-Xx/DarkSoleil/blob/main/DarkSoleil/UsbTransport.cpp
+https://github.com/xX-Traveler-Xx/DarkSoleil/blob/main/DarkSoleil/main.cpp
