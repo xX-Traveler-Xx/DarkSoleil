@@ -98,6 +98,16 @@
 6. Обмен файлами с телефоном / ПК (профиль OBEX Object Push)
 	• Задача: Отправлять файлы на смартфон (и принимать их на ПК) простым перетаскиванием в окно программы (Drag-and-Drop).
 	• Реализация: Реализация транспортного уровня RFCOMM (PSM 0x0003) и базового протокола передачи объектов OBEX поверх L2CAP.
+---
+
+https://github.com/xX-Traveler-Xx/DarkSoleil/blob/main/DarkSoleil/AudioCapture.cpp
+https://github.com/xX-Traveler-Xx/DarkSoleil/blob/main/DarkSoleil/AudioCapture.h
+https://github.com/xX-Traveler-Xx/DarkSoleil/blob/main/DarkSoleil/BtCore.cpp
+https://github.com/xX-Traveler-Xx/DarkSoleil/blob/main/DarkSoleil/BtCore.h
+https://github.com/xX-Traveler-Xx/DarkSoleil/blob/main/DarkSoleil/SbcEncoder.cpp
+https://github.com/xX-Traveler-Xx/DarkSoleil/blob/main/DarkSoleil/SbcEncoder.h
+https://github.com/xX-Traveler-Xx/DarkSoleil/blob/main/DarkSoleil/UsbTransport.cpp
+https://github.com/xX-Traveler-Xx/DarkSoleil/blob/main/DarkSoleil/main.cpp
 
 ---
 
