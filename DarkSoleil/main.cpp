@@ -70,12 +70,13 @@ int main() {
     }
 
     std::array<uint8_t, 6> targetMac{};
+    uint32_t targetCod = 0;
     bool readyToConnect = false;
 
-    if (BtCore::LoadSavedMac(targetMac)) {
-        BtDeviceInfo savedInfo{ targetMac, "Saved Device", 0 };
+    if (BtCore::LoadSavedMac(targetMac, &targetCod)) {
+        BtDeviceInfo savedInfo{ targetMac, "Saved Device", 0, targetCod };
         SetColor(11);
-        std::cout << "\n  [CFG] Найден сохранённый профиль: " << savedInfo.MacToString() << "\n";
+        std::cout << "\n  [CFG] Найден сохранённый профиль: " << savedInfo.TypeLabel() << " " << savedInfo.MacToString() << "\n";
         SetColor(7);
         std::cout << "        [1] Подключиться автоматически\n";
         std::cout << "        [2] Новое сканирование эфира\n";
@@ -109,7 +110,7 @@ int main() {
         SetColor(7);
         std::cout << "  ----------------------------------------------------------\n";
         for (size_t i = 0; i < devices.size(); ++i) {
-            std::cout << "   [" << i << "]  " << std::left << std::setw(24) << devices[i].name
+            std::cout << "   [" << i << "]  " << std::left << std::setw(13) << devices[i].TypeLabel() << " " << std::setw(24) << devices[i].name
                 << " | MAC: " << devices[i].MacToString()
                 << " | RSSI: " << int(devices[i].rssi) << " dBm\n";
         }
@@ -124,7 +125,8 @@ int main() {
             size_t idx = std::stoul(input);
             if (idx < devices.size()) {
                 targetMac = devices[idx].mac;
-                BtCore::SaveSavedMac(targetMac);
+                targetCod = devices[idx].cod;
+                BtCore::SaveSavedMac(targetMac, targetCod);
                 SetColor(10);
                 std::cout << "  [+] Выбрано: " << devices[idx].name << " (сохранено в DarkSoleil.cfg)\n";
                 SetColor(7);
@@ -136,7 +138,7 @@ int main() {
         }
     }
 
-    if (!bt.ConnectA2DP(targetMac)) {
+    if (!bt.ConnectA2DP(targetMac, targetCod)) {
         SetColor(12);
         std::cerr << "  [ERR] Не удалось установить A2DP-соединение.\n";
         SetColor(7);

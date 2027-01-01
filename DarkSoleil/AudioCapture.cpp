@@ -15,6 +15,9 @@
 
 #pragma comment(lib, "ole32.lib")
 
+// Отладочная статистика (пакеты, пик): 0 - выключена, 1 - включена
+#define DS_SHOW_STATS 0
+
 // Скрытый системный COM-интерфейс Windows для переключения устройства воспроизведения по умолчанию
 interface DECLSPEC_UUID("f8679f50-850a-41cf-9c72-430f290290c8")
 IPolicyConfig : public IUnknown{
@@ -442,7 +445,9 @@ void AudioCapture::CaptureLoop() {
             cable.capture->ReleaseBuffer(frames);
 
             resampler.Process(stereo, pcm);
+#if DS_SHOW_STATS
             for (int16_t v : pcm) peak = (std::max)(peak, std::abs(int(v)));
+#endif
             PushSamples(pcm.data(), pcm.size());
             ++packets;
         }
@@ -457,8 +462,10 @@ void AudioCapture::CaptureLoop() {
 
         const ULONGLONG now = GetTickCount64();
         if (now - lastReport >= 2000) {
+#if DS_SHOW_STATS
             std::cout << "  [CAPTURE] пакетов: " << packets << " | пик: " << peak << " / 32767"
                 << " | усиление: " << int(m_volumeScale.load() * 100.0f + 0.5f) << "%\n";
+#endif
             packets = 0;
             peak = 0;
             lastReport = now;

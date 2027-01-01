@@ -8,8 +8,12 @@
 #include <cmath>
 #include <algorithm>
 #include <mutex>
+#include <functional>
 #include <timeapi.h>
 #pragma comment(lib, "winmm.lib")
+
+// Отладочная статистика (пакеты, пик): 0 - выключена, 1 - включена
+#define DS_SHOW_STATS 0
 
 namespace {
 // Состояние канала (в программе один BtCore, поэтому BtCore.h не меняется)
@@ -60,6 +64,282 @@ BOOL WINAPI DisconnectOnClose(DWORD type) {
     }
     return FALSE;
 }
+
+// ---------- Заряд батареи: SDP -> RFCOMM -> HFP (AT-команды) ----------
+// BATTERY-BEGIN
+class BatteryLink {
+public:
+    using Sender = std::function<void(uint16_t, const std::vector<uint8_t>&)>;
+
+    void Start(Sender sender, const std::string& label) {
+        *this = BatteryLink();
+        m_send = std::move(sender);
+        m_label = label;
+        m_send(0x0001, { 0x02, 0x10, 0x04, 0x00, 0x01, 0x00, SDP_CID, 0x00 });   // L2CAP к SDP (PSM 1)
+    }
+
+    // payload - данные L2CAP без заголовков. true, если пакет относится к нашим каналам
+    bool OnPacket(uint16_t cid, const std::vector<uint8_t>& p) {
+        if (!m_send) return false;
+        if (cid == 0x0001) return OnSignal(p);
+        if (cid == SDP_CID) { OnSdp(p); return true; }
+        if (cid == RF_CID) { OnRfcomm(p); return true; }
+        return false;
+    }
+
+private:
+    static constexpr uint8_t SDP_CID = 0x42;
+    static constexpr uint8_t RF_CID = 0x43;
+    struct Channel { uint16_t remote = 0; bool cfgIn = false, cfgOut = false, ready = false; };
+
+    Sender m_send;
+    std::string m_label, m_line;
+    Channel m_sdp, m_rf;
+    std::vector<uint8_t> m_sdpData, m_txQueue;
+    int m_sdpRounds = 0, m_txCredits = 0, m_percent = -1;
+    size_t m_frameSize = 127;
+    uint8_t m_dlci = 0;
+    bool m_creditFlow = false, m_exact = false;
+
+    bool OnSignal(const std::vector<uint8_t>& p) {
+        if (p.size() < 6) return false;
+        const uint8_t code = p[0], id = p[1];
+        const uint16_t first = uint16_t(p[4] | (p[5] << 8));
+
+        if (code == 0x03 && p.size() >= 10) {                    // Connection Response
+            const uint16_t ours = uint16_t(p[6] | (p[7] << 8));
+            Channel* ch = Find(ours);
+            if (!ch) return false;
+            const uint16_t result = uint16_t(p[8] | (p[9] << 8));
+            if (result == 0) {
+                ch->remote = first;
+                m_send(0x0001, { 0x04, uint8_t(ours == SDP_CID ? 0x11 : 0x13), 0x04, 0x00,
+                    uint8_t(first & 0xFF), uint8_t(first >> 8), 0x00, 0x00 });
+            }
+            else if (result != 1) {
+                std::cout << "  [БАТАРЕЯ] Устройство отклонило канал, заряд недоступен.\n";
+            }
+            return true;
+        }
+
+        Channel* ch = Find(first);
+        if (!ch) return false;
+        if (code == 0x04) {                                      // Configure Request
+            m_send(0x0001, { 0x05, id, 0x06, 0x00, uint8_t(ch->remote & 0xFF), uint8_t(ch->remote >> 8), 0, 0, 0, 0 });
+            ch->cfgIn = true;
+        }
+        else if (code == 0x05) {                                 // Configure Response
+            if (p.size() >= 10 && p[8] == 0 && p[9] == 0) ch->cfgOut = true;
+        }
+        else if (code == 0x06 && p.size() >= 8) {                // Disconnection Request
+            m_send(0x0001, { 0x07, id, 0x04, 0x00, p[4], p[5], p[6], p[7] });
+            ch->ready = false;
+            return true;
+        }
+        else {
+            return true;
+        }
+
+        if (ch->cfgIn && ch->cfgOut && !ch->ready) {
+            ch->ready = true;
+            if (first == SDP_CID) SendSdpRequest({ 0x00 });
+            else SendFrame(0, 0x3F, {});                          // SABM на DLCI 0
+        }
+        return true;
+    }
+
+    Channel* Find(uint16_t ourCid) {
+        if (ourCid == SDP_CID) return &m_sdp;
+        if (ourCid == RF_CID) return &m_rf;
+        return nullptr;
+    }
+
+    // Ищем RFCOMM-канал сервиса Hands-Free (UUID 0x111E)
+    void SendSdpRequest(const std::vector<uint8_t>& continuation) {
+        std::vector<uint8_t> params = { 0x35, 0x03, 0x19, 0x11, 0x1E, 0x01, 0x00, 0x35, 0x03, 0x09, 0x00, 0x04 };
+        params.insert(params.end(), continuation.begin(), continuation.end());
+        std::vector<uint8_t> pdu = { 0x06, 0x00, 0x01, 0x00, uint8_t(params.size()) };
+        pdu.insert(pdu.end(), params.begin(), params.end());
+        m_send(m_sdp.remote, pdu);
+    }
+
+    void OnSdp(const std::vector<uint8_t>& p) {
+        if (p.size() < 8 || p[0] != 0x07) return;
+        const size_t count = (size_t(p[5]) << 8) | p[6];
+        if (7 + count >= p.size()) return;
+        m_sdpData.insert(m_sdpData.end(), p.begin() + 7, p.begin() + 7 + count);
+
+        const size_t cont = 7 + count;
+        if (p[cont] != 0 && cont + 1 + p[cont] <= p.size() && ++m_sdpRounds < 32) {
+            SendSdpRequest(std::vector<uint8_t>(p.begin() + cont, p.begin() + cont + 1 + p[cont]));
+            return;
+        }
+
+        uint8_t channel = 0;
+        for (size_t i = 0; i + 4 < m_sdpData.size(); ++i) {
+            if (m_sdpData[i] == 0x19 && m_sdpData[i + 1] == 0x00 && m_sdpData[i + 2] == 0x03 && m_sdpData[i + 3] == 0x08) {
+                channel = m_sdpData[i + 4];
+                break;
+            }
+        }
+        m_send(0x0001, { 0x06, 0x12, 0x04, 0x00, uint8_t(m_sdp.remote & 0xFF), uint8_t(m_sdp.remote >> 8), SDP_CID, 0x00 });
+        if (channel == 0 || channel > 30) {
+            std::cout << "  [БАТАРЕЯ] Устройство не поддерживает Hands-Free, заряд недоступен.\n";
+            return;
+        }
+        m_dlci = uint8_t(channel << 1);
+        m_send(0x0001, { 0x02, 0x14, 0x04, 0x00, 0x03, 0x00, RF_CID, 0x00 });     // L2CAP к RFCOMM (PSM 3)
+    }
+
+    static uint8_t Fcs(const uint8_t* data, size_t len) {
+        uint8_t crc = 0xFF;
+        for (size_t i = 0; i < len; ++i) {
+            crc ^= data[i];
+            for (int b = 0; b < 8; ++b) crc = (crc & 1) ? uint8_t((crc >> 1) ^ 0xE0) : uint8_t(crc >> 1);
+        }
+        return uint8_t(0xFF - crc);
+    }
+
+    // credits >= 0: кадр UIH с байтом кредитов
+    void SendFrame(uint8_t dlci, uint8_t control, const std::vector<uint8_t>& data, int credits = -1) {
+        const uint8_t cr = (control == 0x73) ? 0x00 : 0x02;
+        std::vector<uint8_t> f = { uint8_t((dlci << 2) | cr | 0x01), control };
+        if (data.size() < 128) f.push_back(uint8_t((data.size() << 1) | 1));
+        else {
+            f.push_back(uint8_t((data.size() << 1) & 0xFE));
+            f.push_back(uint8_t(data.size() >> 7));
+        }
+        const uint8_t fcs = Fcs(f.data(), (control & 0xEF) == 0xEF ? 2 : f.size());
+        if (credits >= 0) f.push_back(uint8_t(credits));
+        f.insert(f.end(), data.begin(), data.end());
+        f.push_back(fcs);
+        m_send(m_rf.remote, f);
+    }
+
+    void OnRfcomm(const std::vector<uint8_t>& p) {
+        if (p.size() < 4) return;
+        const uint8_t dlci = p[0] >> 2, control = p[1], type = control & 0xEF;
+        size_t len = p[2] >> 1, pos = 3;
+        if (!(p[2] & 1)) len |= size_t(p[pos++]) << 7;
+
+        if (type == 0x63) {                                      // UA
+            if (dlci == 0) {
+                SendFrame(0, 0xEF, { 0x83, 0x11, m_dlci, 0xF0, 0x00, 0x00, 127, 0x00, 0x00, 0x07 }); // PN
+            }
+            else if (dlci == m_dlci) {
+                SendFrame(0, 0xEF, { 0xE3, 0x05, uint8_t((m_dlci << 2) | 3), 0x8D });                 // MSC
+                std::cout << "  [БАТАРЕЯ] Канал открыт, жду отчет о заряде от устройства...\n";
+            }
+            return;
+        }
+        if (type == 0x43) { SendFrame(dlci, 0x73, {}); return; } // DISC
+        if (type == 0x0F) {                                      // DM
+            std::cout << "  [БАТАРЕЯ] Устройство отказало в RFCOMM, заряд недоступен.\n";
+            return;
+        }
+        if (type != 0xEF) return;
+
+        if (dlci != 0 && (control & 0x10) && m_creditFlow) {
+            if (pos >= p.size()) return;
+            m_txCredits += p[pos++];
+        }
+        if (pos + len >= p.size()) return;
+        const uint8_t* data = p.data() + pos;
+
+        if (dlci == 0) {
+            if (len < 2) return;
+            const uint8_t cmd = data[0];
+            const size_t n = data[1] >> 1;
+            if (n + 2 > len) return;
+            if (cmd == 0x81 && n >= 8) {                         // ответ PN
+                m_creditFlow = (data[3] & 0xF0) == 0xE0;
+                m_frameSize = size_t(data[6] | (data[7] << 8));
+                if (m_frameSize == 0 || m_frameSize > 127) m_frameSize = 127;
+                m_txCredits = m_creditFlow ? (data[9] & 0x07) : 0;
+                SendFrame(m_dlci, 0x3F, {});                     // SABM на канал HFP
+            }
+            else if (cmd == 0xE3 || cmd == 0x93 || cmd == 0x53 || cmd == 0x23) {
+                std::vector<uint8_t> rsp(data, data + 2 + n);
+                rsp[0] = uint8_t(cmd & ~0x02);                   // та же команда как ответ
+                SendFrame(0, 0xEF, rsp);
+            }
+        }
+        else if (dlci == m_dlci && len > 0) {
+            for (size_t i = 0; i < len; ++i) {
+                if (data[i] == '\r') { OnAt(m_line); m_line.clear(); }
+                else if (data[i] != '\n' && m_line.size() < 512) m_line += char(data[i]);
+            }
+            if (m_creditFlow) SendFrame(m_dlci, 0xFF, {}, 1);    // вернуть кредит
+        }
+        Flush();
+    }
+
+    void Flush() {
+        while (!m_txQueue.empty() && (!m_creditFlow || m_txCredits > 0)) {
+            const size_t n = (std::min)(m_frameSize, m_txQueue.size());
+            SendFrame(m_dlci, 0xEF, std::vector<uint8_t>(m_txQueue.begin(), m_txQueue.begin() + n));
+            m_txQueue.erase(m_txQueue.begin(), m_txQueue.begin() + n);
+            if (m_creditFlow) --m_txCredits;
+        }
+    }
+
+    void Reply(const std::string& text) {
+        const std::string line = "\r\n" + text + "\r\n";
+        m_txQueue.insert(m_txQueue.end(), line.begin(), line.end());
+    }
+
+    // Мы играем роль телефона (Audio Gateway)
+    void OnAt(const std::string& at) {
+        auto is = [&](const char* prefix) { return at.rfind(prefix, 0) == 0; };
+        if (at.empty()) return;
+
+        if (is("AT+BRSF=")) Reply("+BRSF: 1024");               // поддерживаем HF Indicators
+        else if (is("AT+CIND=?")) Reply("+CIND: (\"service\",(0,1)),(\"call\",(0,1)),(\"callsetup\",(0-3)),"
+            "(\"callheld\",(0-2)),(\"signal\",(0-5)),(\"roam\",(0,1)),(\"battchg\",(0-5))");
+        else if (is("AT+CIND?")) Reply("+CIND: 1,0,0,0,5,0,5");
+        else if (is("AT+BIND=?")) Reply("+BIND: (2)");           // 2 = уровень батареи
+        else if (is("AT+BIND?")) Reply("+BIND: 2,1");
+        else if (is("AT+XAPL=")) Reply("+XAPL=iPhone,2");        // разрешаем AT+IPHONEACCEV
+        else if (is("AT+BIEV=")) {
+            int indicator = 0, value = -1;
+            if (ParseInts(at.substr(8), indicator, value) && indicator == 2 && value >= 0 && value <= 100) {
+                m_exact = true;
+                Report(value);
+            }
+        }
+        else if (is("AT+IPHONEACCEV=")) {
+            std::istringstream in(at.substr(15));
+            int pairs = 0, key = 0, value = 0;
+            char comma = 0;
+            in >> pairs;
+            for (int i = 0; i < pairs && (in >> comma >> key >> comma >> value); ++i) {
+                if (key == 1 && value >= 0 && value <= 9 && !m_exact) Report((value + 1) * 10);
+            }
+        }
+        else if (!(is("AT+BAC=") || is("AT+CMER=") || is("AT+BIND=") || is("AT+CMEE=") || is("AT+CLIP=") ||
+                   is("AT+CCWA=") || is("AT+NREC=") || is("AT+VGS=") || is("AT+VGM="))) {
+            Reply("ERROR");
+            return;
+        }
+        Reply("OK");
+    }
+
+    static bool ParseInts(const std::string& s, int& a, int& b) {
+        std::istringstream in(s);
+        char comma = 0;
+        return static_cast<bool>(in >> a >> comma >> b);
+    }
+
+    void Report(int percent) {
+        if (percent == m_percent) return;
+        m_percent = percent;
+        std::cout << "  [БАТАРЕЯ] " << m_label << " заряд " << percent << "%"
+            << (m_exact ? "" : " (шаг устройства 10%)") << "\n";
+    }
+};
+// BATTERY-END
+
+BatteryLink g_battery;                       // работает только в потоке приема ACL
 }
 
 std::string BtDeviceInfo::MacToString() const {
@@ -69,6 +349,26 @@ std::string BtDeviceInfo::MacToString() const {
         if (i > 0) oss << ":";
     }
     return oss.str();
+}
+
+// Тип устройства по Class of Device
+std::string BtDeviceInfo::TypeLabel() const {
+    const uint32_t major = (cod >> 8) & 0x1F;
+    const uint32_t minor = (cod >> 2) & 0x3F;
+    if (major == 0x02) return minor == 3 ? "[СМАРТФОН]" : "[ТЕЛЕФОН]";
+    if (major == 0x04) {
+        if (minor == 1 || minor == 2 || minor == 6) return "[НАУШНИКИ]";
+        return minor == 5 ? "[КОЛОНКА]" : "[АУДИО]";
+    }
+    if (major == 0x05) {
+        const uint32_t kind = (cod >> 2) & 0x0F;
+        if (kind == 1 || kind == 2) return "[ГЕЙМПАД]";
+        const uint32_t input = (cod >> 6) & 0x03;
+        if (input == 2) return "[МЫШЬ]";
+        if (input != 0) return "[КЛАВИАТУРА]";
+    }
+    if (major == 0x01) return "[КОМПЬЮТЕР]";
+    return "[?]";
 }
 
 BtCore::BtCore(UsbTransport& usb, AudioCapture& audio)
@@ -235,6 +535,7 @@ std::vector<BtDeviceInfo> BtCore::ScanDevices(uint8_t durationSeconds) {
                 BtDeviceInfo info;
                 std::memcpy(info.mac.data(), &ev[3], 6);
                 info.rssi = static_cast<int8_t>(ev[16]);
+                info.cod = ev[11] | (uint32_t(ev[12]) << 8) | (uint32_t(ev[13]) << 16);
                 if (ev.size() > 17) {
                     info.name = ParseEirName(&ev[17], ev.size() - 17);
                 }
@@ -244,12 +545,13 @@ std::vector<BtDeviceInfo> BtCore::ScanDevices(uint8_t durationSeconds) {
                     if (existing.mac == info.mac) {
                         exists = true;
                         if (existing.name.empty() && !info.name.empty()) existing.name = info.name;
+                        existing.cod = info.cod;
                         break;
                     }
                 }
                 if (!exists) {
                     found.push_back(info);
-                    std::cout << "      -> Обнаружен сигнал: " << info.MacToString()
+                    std::cout << "      -> Обнаружен сигнал: " << info.TypeLabel() << " " << info.MacToString()
                         << " | Сигнал: " << int(info.rssi) << " dBm"
                         << (info.name.empty() ? "" : " | Имя: " + info.name) << "\n";
                 }
@@ -261,6 +563,10 @@ std::vector<BtDeviceInfo> BtCore::ScanDevices(uint8_t durationSeconds) {
                     BtDeviceInfo info;
                     std::memcpy(info.mac.data(), &ev[offset], 6);
                     info.rssi = (ev[0] == 0x22 && offset + 13 < ev.size()) ? static_cast<int8_t>(ev[offset + 13]) : 0;
+                    const size_t codPos = 3 + size_t(numResponses) * (ev[0] == 0x22 ? 8 : 9) + size_t(i) * 3;
+                    if (codPos + 2 < ev.size()) {
+                        info.cod = ev[codPos] | (uint32_t(ev[codPos + 1]) << 8) | (uint32_t(ev[codPos + 2]) << 16);
+                    }
 
                     bool exists = false;
                     for (const auto& existing : found) {
@@ -268,7 +574,7 @@ std::vector<BtDeviceInfo> BtCore::ScanDevices(uint8_t durationSeconds) {
                     }
                     if (!exists) {
                         found.push_back(info);
-                        std::cout << "      -> Обнаружен сигнал: " << info.MacToString() << "\n";
+                        std::cout << "      -> Обнаружен сигнал: " << info.TypeLabel() << " " << info.MacToString() << "\n";
                     }
                     offset += 14;
                 }
@@ -334,9 +640,10 @@ bool BtCore::SendL2capPacket(uint16_t cid, const std::vector<uint8_t>& payload) 
     return true;
 }
 
-bool BtCore::ConnectA2DP(const std::array<uint8_t, 6>& targetMac) {
+bool BtCore::ConnectA2DP(const std::array<uint8_t, 6>& targetMac, uint32_t cod) {
     Disconnect();
     m_remoteMac = targetMac;
+    m_remoteCod = cod;
 
     BtDeviceInfo targetInfo{ targetMac, "", 0 };
     std::cout << "  [BT] Установка ACL-соединения с " << targetInfo.MacToString() << "...\n";
@@ -576,10 +883,25 @@ bool BtCore::StartAudioStream() {
 
     // Входящие данные: отвечаем на служебные L2CAP-запросы наушников
     g_aclThread = std::thread([this]() {
-        std::vector<uint8_t> acl;
+        const BtDeviceInfo target{ m_remoteMac, "", 0, m_remoteCod };
+        g_battery.Start([this](uint16_t cid, const std::vector<uint8_t>& data) { SendL2capPacket(cid, data); },
+            target.TypeLabel());
+
+        std::vector<uint8_t> part, acl;
         while (g_readersRun.load()) {
-            if (!m_usb.ReadAclData(acl, 100) || acl.size() < 12) continue;
-            if ((acl[6] | (acl[7] << 8)) != 0x0001) continue;
+            if (!m_usb.ReadAclData(part, 100) || part.size() < 4) continue;
+            // Сборка фрагментированных L2CAP-пакетов (PB = 01 - продолжение)
+            if (((part[1] >> 4) & 0x03) == 0x01) {
+                if (acl.empty()) continue;
+                acl.insert(acl.end(), part.begin() + 4, part.end());
+            }
+            else acl = part;
+            if (acl.size() < 8 || acl.size() < 8u + (acl[4] | (acl[5] << 8))) continue;
+
+            const uint16_t cid = uint16_t(acl[6] | (acl[7] << 8));
+            const std::vector<uint8_t> payload(acl.begin() + 8, acl.begin() + 8 + (acl[4] | (acl[5] << 8)));
+            if (g_battery.OnPacket(cid, payload)) continue;
+            if (cid != 0x0001 || acl.size() < 12) continue;
             const uint8_t code = acl[8], id = acl[9];
             if (code == 0x04 && acl.size() >= 14) {          // Configure Request
                 TrackPeerMtu(acl);
@@ -624,9 +946,11 @@ void BtCore::AudioStreamLoop() {
     while (m_streaming.load() && m_connected.load()) {
         const auto now = std::chrono::steady_clock::now();
         if (now - lastReport >= std::chrono::seconds(2)) {
+#if DS_SHOW_STATS
             std::cout << "  [BT-TX] пакетов: " << sent << " (SBC-кадров: " << sent * framesPerPacket
                 << ") | пик: " << peak << " / 32767 | ошибок: " << failed
                 << " | свободно буферов: " << g_aclCredits.load() << "/" << g_aclTotal.load() << "\n";
+#endif
             sent = failed = 0;
             peak = 0;
             lastReport = now;
@@ -668,7 +992,9 @@ void BtCore::AudioStreamLoop() {
         if (SendL2capPacket(m_avdtpMediaCid, mediaPacket)) {
             ++sent;
             failedInRow = 0;
+#if DS_SHOW_STATS
             for (int16_t v : pcm) peak = (std::max)(peak, std::abs(int(v)));
+#endif
         }
         else {
             ++failed;
@@ -715,7 +1041,7 @@ void BtCore::Disconnect() {
     m_aclHandle = 0;
 }
 
-bool BtCore::SaveSavedMac(const std::array<uint8_t, 6>& mac, const std::string& filename) {
+bool BtCore::SaveSavedMac(const std::array<uint8_t, 6>& mac, uint32_t cod, const std::string& filename) {
     std::ofstream file(filename, std::ios::trunc);
     if (!file.is_open()) return false;
     for (int i = 0; i < 6; ++i) {
@@ -723,10 +1049,11 @@ bool BtCore::SaveSavedMac(const std::array<uint8_t, 6>& mac, const std::string& 
         file << std::hex << std::setw(2) << std::setfill('0') << val;
         if (i < 5) file << " ";
     }
+    file << " " << std::hex << cod;
     return true;
 }
 
-bool BtCore::LoadSavedMac(std::array<uint8_t, 6>& outMac, const std::string& filename) {
+bool BtCore::LoadSavedMac(std::array<uint8_t, 6>& outMac, uint32_t* outCod, const std::string& filename) {
     std::ifstream file(filename);
     if (!file.is_open()) return false;
     for (int i = 0; i < 6; ++i) {
@@ -734,5 +1061,7 @@ bool BtCore::LoadSavedMac(std::array<uint8_t, 6>& outMac, const std::string& fil
         if (!(file >> std::hex >> byteVal)) return false;
         outMac[i] = uint8_t(byteVal & 0xFF);
     }
+    uint32_t cod = 0;
+    if (outCod) *outCod = (file >> std::hex >> cod) ? cod : 0;   // в старом cfg этого поля нет
     return true;
 }

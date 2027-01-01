@@ -14,7 +14,9 @@ struct BtDeviceInfo {
     std::array<uint8_t, 6> mac{};
     std::string name;
     int8_t rssi = 0;
+    uint32_t cod = 0;   // Class of Device (3 байта из Inquiry)
     std::string MacToString() const;
+    std::string TypeLabel() const;
 };
 
 class BtCore {
@@ -27,14 +29,14 @@ public:
 
     bool InitializeChip();
     std::vector<BtDeviceInfo> ScanDevices(uint8_t durationSeconds = 8);
-    bool ConnectA2DP(const std::array<uint8_t, 6>& targetMac);
+    bool ConnectA2DP(const std::array<uint8_t, 6>& targetMac, uint32_t cod = 0);
     bool StartAudioStream();
     void Disconnect();
 
     bool IsConnected() const { return m_connected.load(); }
 
-    static bool SaveSavedMac(const std::array<uint8_t, 6>& mac, const std::string& filename = "DarkSoleil.cfg");
-    static bool LoadSavedMac(std::array<uint8_t, 6>& outMac, const std::string& filename = "DarkSoleil.cfg");
+    static bool SaveSavedMac(const std::array<uint8_t, 6>& mac, uint32_t cod = 0, const std::string& filename = "DarkSoleil.cfg");
+    static bool LoadSavedMac(std::array<uint8_t, 6>& outMac, uint32_t* outCod = nullptr, const std::string& filename = "DarkSoleil.cfg");
 
 private:
     bool WaitForCommandComplete(uint16_t expectedOpcode, std::vector<uint8_t>& outEvent, uint32_t timeoutMs = 1000);
@@ -53,6 +55,7 @@ private:
     uint16_t m_avdtpSignalingCid = 0x0040;
     uint16_t m_avdtpMediaCid = 0x0041;
     uint8_t m_remoteSeid = 0x01;
+    uint32_t m_remoteCod = 0;
 
     std::atomic<bool> m_connected{ false };
     std::atomic<bool> m_streaming{ false };
