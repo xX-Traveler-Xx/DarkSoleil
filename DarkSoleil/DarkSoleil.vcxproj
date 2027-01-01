@@ -143,6 +143,7 @@
     <ClInclude Include="BtCore.h" />
     <ClInclude Include="miniaudio.h" />
     <ClInclude Include="resource.h" />
+    <ClInclude Include="resource1.h" />
     <ClInclude Include="SbcEncoder.h" />
     <ClInclude Include="UsbTransport.h" />
   </ItemGroup>
@@ -154,10 +155,10 @@
     <ClCompile Include="UsbTransport.cpp" />
   </ItemGroup>
   <ItemGroup>
-    <Image Include="..\..\..\..\Desktop\BT.ico" />
+    <ResourceCompile Include="Resource.rc" />
   </ItemGroup>
   <ItemGroup>
-    <ResourceCompile Include="Resource.rc" />
+    <Image Include="..\..\..\..\Desktop\BT.ico" />
   </ItemGroup>
   <Import Project="$(VCTargetsPath)\Microsoft.Cpp.targets" />
   <ImportGroup Label="ExtensionTargets">
