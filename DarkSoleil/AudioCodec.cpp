@@ -235,6 +235,7 @@ bool ParseCapabilities(const std::vector<uint8_t>& r, uint8_t seid, CodecChoice&
             return true;
         }
         if (codec == CODEC_AAC && n >= 6) {
+            return false;   // тест: AAC выключен
             // MPEG-2/4 AAC LC, 44100 Гц, 2 канала
             const uint8_t object = (info[0] & 0x80) ? 0x80 : uint8_t(info[0] & 0x40);
             if (!object || !(info[1] & 0x01) || !(info[2] & 0x04)) return false;
@@ -364,6 +365,8 @@ bool AudioEncoder::BuildPacket(const int16_t* pcm, std::vector<uint8_t>& packet)
         if (!m_aac || !m_aac->Encode(pcm)) return false;
         if (!m_aac->frames.empty()) {
             RtpHeader(packet);
+            // Бит M: в пакете целый AudioMuxElement. Без него наушники ждут продолжения
+            packet[1] |= 0x80;
             AppendLatm(packet, m_aac->frames.front());
             m_aac->frames.pop_front();
             if (packet.size() > m_mtu) {   // не влезает в MTU наушников - пропуск
