@@ -807,36 +807,67 @@ bool BtCore::ConnectA2DP(const std::array<uint8_t, 6>& targetMac, uint32_t cod) 
 
     std::vector<uint8_t> avdtpDiscover = { 0x00, 0x01 };
     SendL2capPacket(m_avdtpSignalingCid, avdtpDiscover);
+    std::vector<uint8_t> sinks;
     if (waitL2capResponse(0x0040, 0x02, resp, 1500) && resp.size() >= 4) {
         for (size_t i = 2; i + 1 < resp.size(); i += 2) {
             uint8_t seid = resp[i] >> 2;
             uint8_t mediaType = resp[i + 1] >> 4;
             bool isSink = (resp[i + 1] & 0x08) != 0;
-            if (mediaType == 0x00 && isSink) {
-                m_remoteSeid = seid;
-                std::cout << "  [BT] Найден Audio Sink SEID наушников: " << int(m_remoteSeid) << "\n";
-                break;
-            }
+            bool inUse = (resp[i] & 0x02) != 0;
+            if (mediaType == 0x00 && isSink && !inUse) sinks.push_back(seid);
         }
     }
+    if (!sinks.empty()) m_remoteSeid = sinks.front();
 
-    std::vector<uint8_t> avdtpSetConfig = {
-        0x10, 0x03,
-        uint8_t(m_remoteSeid << 2),
-        0x04,
-        0x01, 0x00,
-        0x07, 0x06,
-        0x00, 0x00,
-        0x22,
-        0x15,
-        0x02, 0x35
-    };
-    SendL2capPacket(m_avdtpSignalingCid, avdtpSetConfig);
-    waitL2capResponse(0x0040, 0x12, resp, 800);
+    // Спрашиваем у каждого Audio Sink, какой кодек он поддерживает
+    std::vector<CodecChoice> choices;
+    for (uint8_t seid : sinks) {
+        SendL2capPacket(m_avdtpSignalingCid, { 0x40, 0x02, uint8_t(seid << 2) });
+        CodecChoice choice;
+        if (waitL2capResponse(0x0040, 0x42, resp, 800) && ParseCapabilities(resp, seid, choice)) {
+            std::cout << "  [CODEC] SEID " << int(seid) << ": " << CodecName(choice.type) << "\n";
+            choices.push_back(choice);
+        }
+    }
+    // Лучший кодек первым, SBC остаётся запасным
+    std::stable_sort(choices.begin(), choices.end(),
+        [](const CodecChoice& a, const CodecChoice& b) { return a.type > b.type; });
+    if (choices.empty() || choices.back().type != CodecType::SBC) choices.push_back(DefaultSbc(m_remoteSeid));
 
-    std::vector<uint8_t> avdtpOpen = { 0x20, 0x06, uint8_t(m_remoteSeid << 2) };
-    SendL2capPacket(m_avdtpSignalingCid, avdtpOpen);
-    waitL2capResponse(0x0040, 0x22, resp, 800);
+    for (size_t i = 0; i < choices.size(); ++i) {
+        const CodecChoice& choice = choices[i];
+        const bool last = (i + 1 == choices.size());
+
+        AudioEncoder probe(m_sbcEncoder);
+        if (!last && !probe.Init(choice.type, 672, choice.bitrate)) continue;
+
+        m_remoteSeid = choice.seid;
+        m_codec = choice.type;
+        m_codecBitrate = choice.bitrate;
+
+        std::vector<uint8_t> avdtpSetConfig = {
+            0x10, 0x03,
+            uint8_t(m_remoteSeid << 2),
+            0x04,
+            0x01, 0x00,
+            0x07, uint8_t(choice.config.size() + 1),
+            0x00
+        };
+        avdtpSetConfig.insert(avdtpSetConfig.end(), choice.config.begin(), choice.config.end());
+        SendL2capPacket(m_avdtpSignalingCid, avdtpSetConfig);
+        bool ok = waitL2capResponse(0x0040, 0x12, resp, 800);
+
+        if (ok || last) {
+            std::vector<uint8_t> avdtpOpen = { 0x20, 0x06, uint8_t(m_remoteSeid << 2) };
+            SendL2capPacket(m_avdtpSignalingCid, avdtpOpen);
+            ok = waitL2capResponse(0x0040, 0x22, resp, 800);
+        }
+        if (ok || last) break;
+
+        std::cout << "  [CODEC] " << CodecName(choice.type) << " не принят, пробуем следующий...\n";
+        SendL2capPacket(m_avdtpSignalingCid, { 0x50, 0x0A, uint8_t(m_remoteSeid << 2) });   // AVDTP Abort
+        waitL2capResponse(0x0040, 0x52, resp, 500);
+    }
 
     std::vector<uint8_t> l2capMediaReq = { 0x02, 0x03, 0x04, 0x00, 0x19, 0x00, 0x41, 0x00 };
     SendL2capPacket(0x0001, l2capMediaReq);
@@ -856,7 +887,7 @@ bool BtCore::ConnectA2DP(const std::array<uint8_t, 6>& targetMac, uint32_t cod) 
     SendL2capPacket(m_avdtpSignalingCid, avdtpStart);
     waitL2capResponse(0x0040, 0x32, resp, 800);
 
-    std::cout << "  [BT] Профиль A2DP Stereo (44.1 кГц, Bitpool 53) активирован!\n";
+    std::cout << "  [BT] Профиль A2DP Stereo (44.1 кГц, " << CodecName(m_codec) << ") активирован!\n";
     return true;
 }
 
@@ -927,16 +958,18 @@ bool BtCore::StartAudioStream() {
 
 void BtCore::AudioStreamLoop() {
     std::cout << "  [STREAM] Запущена передача аудиопотока в беспроводные наушники!\n";
-    uint16_t rtpSeq = 1;
-    uint32_t rtpTimestamp = 0;
-
-    constexpr size_t SAMPLES_PER_FRAME = 128 * 2;
-    // Столько SBC-кадров, сколько влезает в MTU наушников (не больше 5)
     const size_t mtu = g_peerMediaMtu.load();
-    const size_t framesPerPacket = (mtu >= 13 + 118) ? (std::min)(size_t(5), (mtu - 13) / 118) : 1;
-    std::cout << "  [STREAM] MTU наушников: " << mtu << ", SBC-кадров в пакете: " << framesPerPacket << "\n";
+    AudioEncoder encoder(m_sbcEncoder);
+    if (!encoder.Init(m_codec, mtu, m_codecBitrate)) {
+        std::cerr << "  [STREAM] Не удалось запустить кодек " << CodecName(m_codec) << ".\n";
+        m_connected.store(false);
+        return;
+    }
+    const size_t samplesPerPacket = encoder.SamplesPerPacket();
+    std::cout << "  [STREAM] MTU наушников: " << mtu << ", кодек: " << CodecName(m_codec)
+        << ", сэмплов в пакете: " << samplesPerPacket << "\n";
 
-    const std::chrono::nanoseconds packetTime(framesPerPacket * 128ULL * 1000000000ULL / 44100ULL);
+    const std::chrono::nanoseconds packetTime(samplesPerPacket * 1000000000ULL / 44100ULL);
     auto nextPacketTime = std::chrono::steady_clock::now();
     auto lastReport = nextPacketTime;
     unsigned sent = 0, failed = 0, failedInRow = 0;
@@ -947,7 +980,7 @@ void BtCore::AudioStreamLoop() {
         const auto now = std::chrono::steady_clock::now();
         if (now - lastReport >= std::chrono::seconds(2)) {
 #if DS_SHOW_STATS
-            std::cout << "  [BT-TX] пакетов: " << sent << " (SBC-кадров: " << sent * framesPerPacket
+            std::cout << "  [BT-TX] пакетов: " << sent << " (сэмплов: " << sent * samplesPerPacket
                 << ") | пик: " << peak << " / 32767 | ошибок: " << failed
                 << " | свободно буферов: " << g_aclCredits.load() << "/" << g_aclTotal.load() << "\n";
 #endif
@@ -957,39 +990,22 @@ void BtCore::AudioStreamLoop() {
         }
 
         std::vector<int16_t> pcm;
-        if (m_audio.PopSamples(pcm, framesPerPacket * SAMPLES_PER_FRAME) == 0) {
+        if (m_audio.PopSamples(pcm, samplesPerPacket * 2) == 0) {
             Sleep(2);
             continue;
         }
 
         std::vector<uint8_t> mediaPacket;
-        mediaPacket.reserve(13 + framesPerPacket * 118);
-
-        mediaPacket.push_back(0x80);
-        mediaPacket.push_back(0x60);
-        mediaPacket.push_back(uint8_t((rtpSeq >> 8) & 0xFF));
-        mediaPacket.push_back(uint8_t(rtpSeq & 0xFF));
-        rtpSeq++;
-
-        mediaPacket.push_back(uint8_t((rtpTimestamp >> 24) & 0xFF));
-        mediaPacket.push_back(uint8_t((rtpTimestamp >> 16) & 0xFF));
-        mediaPacket.push_back(uint8_t((rtpTimestamp >> 8) & 0xFF));
-        mediaPacket.push_back(uint8_t(rtpTimestamp & 0xFF));
-        rtpTimestamp += uint32_t(128 * framesPerPacket);
-
-        mediaPacket.push_back(0x00);
-        mediaPacket.push_back(0x00);
-        mediaPacket.push_back(0x00);
-        mediaPacket.push_back(0x01);
-
-        mediaPacket.push_back(uint8_t(framesPerPacket));
-
-        for (size_t f = 0; f < framesPerPacket; ++f) {
-            auto sbcFrame = m_sbcEncoder.EncodeFrame(&pcm[f * SAMPLES_PER_FRAME]);
-            mediaPacket.insert(mediaPacket.end(), sbcFrame.begin(), sbcFrame.end());
+        if (!encoder.BuildPacket(pcm.data(), mediaPacket)) {
+            std::cerr << "  [STREAM] Ошибка кодирования.\n";
+            m_connected.store(false);
+            break;
         }
 
-        if (SendL2capPacket(m_avdtpMediaCid, mediaPacket)) {
+        if (mediaPacket.empty()) {
+            // кодер AAC ещё набирает данные
+        }
+        else if (SendL2capPacket(m_avdtpMediaCid, mediaPacket)) {
             ++sent;
             failedInRow = 0;
 #if DS_SHOW_STATS

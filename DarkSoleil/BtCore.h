@@ -3,6 +3,7 @@
 #include "UsbTransport.h"
 #include "AudioCapture.h"
 #include "SbcEncoder.h"
+#include "AudioCodec.h"
 #include <array>
 #include <string>
 #include <vector>
@@ -56,6 +57,8 @@ private:
     uint16_t m_avdtpMediaCid = 0x0041;
     uint8_t m_remoteSeid = 0x01;
     uint32_t m_remoteCod = 0;
+    CodecType m_codec = CodecType::SBC;
+    uint32_t m_codecBitrate = 0;
 
     std::atomic<bool> m_connected{ false };
     std::atomic<bool> m_streaming{ false };
