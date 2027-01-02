@@ -13,7 +13,13 @@
 #pragma comment(lib, "winmm.lib")
 
 // Отладочная статистика (пакеты, пик): 0 - выключена, 1 - включена
-#define DS_SHOW_STATS 1
+#define DS_SHOW_STATS 0
+// Диагностика обмена с наушниками: 0 - выключена, 1 - включена
+#define DS_DIAG 0
+// Принудительно SBC вместо лучшего кодека: 0 - выключено, 1 - включено
+#define DS_FORCE_SBC 1
+// Канал заряда батареи (SDP/RFCOMM/HFP): 0 - выключен, 1 - включен
+#define DS_BATTERY 1
 
 namespace {
 // Состояние канала (в программе один BtCore, поэтому BtCore.h не меняется)
@@ -26,6 +32,29 @@ std::atomic<bool> g_readersRun{ false };
 std::thread g_eventThread;
 std::thread g_aclThread;
 
+// Диагностический вывод с временем (мс). При DS_DIAG 0 ничего не печатает
+std::mutex g_diagMutex;
+std::atomic<unsigned> g_diagCompleted{ 0 };   // пакетов подтверждено адаптером за интервал
+
+void Diag(const std::string& text, const uint8_t* data = nullptr, size_t len = 0) {
+#if DS_DIAG
+    static const auto t0 = std::chrono::steady_clock::now();
+    const auto ms = std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - t0).count();
+    std::ostringstream out;
+    out << "  [DIAG " << ms << "] " << text;
+    if (data) {
+        out << " |" << std::hex << std::setfill('0');
+        for (size_t i = 0; i < len && i < 32; ++i) out << ' ' << std::setw(2) << int(data[i]);
+        if (len > 32) out << " ...";
+    }
+    out << "\n";
+    std::lock_guard<std::mutex> lock(g_diagMutex);
+    std::cout << out.str();
+#else
+    (void)text; (void)data; (void)len;
+#endif
+}
+
 // Учёт освободившихся буферов (HCI Number Of Completed Packets)
 void TrackCredits(const std::vector<uint8_t>& ev) {
     if (ev.size() < 3 || ev[0] != 0x13) return;
@@ -33,6 +62,7 @@ void TrackCredits(const std::vector<uint8_t>& ev) {
     for (size_t i = 0, p = 3; i < ev[2] && p + 3 < ev.size(); ++i, p += 4) {
         done += ev[p + 2] | (ev[p + 3] << 8);
     }
+    g_diagCompleted += unsigned(done);
     int cur = g_aclCredits.load();
     while (!g_aclCredits.compare_exchange_weak(cur, (std::min)(cur + done, g_aclTotal.load()))) {}
 }
@@ -142,6 +172,7 @@ private:
 
         if (ch->cfgIn && ch->cfgOut && !ch->ready) {
             ch->ready = true;
+            Diag(first == SDP_CID ? "Батарея: канал SDP открыт" : "Батарея: канал RFCOMM открыт");
             if (first == SDP_CID) SendSdpRequest({ 0x00 });
             else SendFrame(0, 0x3F, {});                          // SABM на DLCI 0
         }
@@ -760,6 +791,14 @@ bool BtCore::ConnectA2DP(const std::array<uint8_t, 6>& targetMac, uint32_t cod) 
     };
     m_usb.SendHciCommand(encCmd, sizeof(encCmd));
     Sleep(300);
+
+    // Состояние медиа-канала. Отдельный флаг: Remote CID наушников тоже может быть равен 0x0041
+    m_avdtpMediaCid = 0x0041;
+    bool mediaExpected = false;   // AVDTP Open отправлен, можно принимать медиа-канал
+    bool mediaOpen = false;       // L2CAP Connection подтвержден
+    bool mediaPeerCfg = false;    // ответили на Configure Request наушников для медиа-канала
+    bool avdtpRejected = false;   // для диагностики: отказ, а не таймаут
+
     auto waitL2capResponse = [&](uint16_t expectedLocalCid, uint8_t expectedCode, std::vector<uint8_t>& outPayload, int timeoutMs) -> bool {
         auto t0 = std::chrono::steady_clock::now();
         while (std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - t0).count() < timeoutMs) {
@@ -782,12 +821,42 @@ bool BtCore::ConnectA2DP(const std::array<uint8_t, 6>& targetMac, uint32_t cod) 
                         0x00, 0x00, 0x00, 0x00
                     };
                     SendL2capPacket(0x0001, cfgRsp);
+                    if (ourCid == 0x0041) {
+                        mediaPeerCfg = true;
+                        if (expectedCode == 0x04) return true;
+                    }
+                    continue;
+                }
+
+                // Information Request: отвечаем Not Supported
+                if (cid == 0x0001 && code == 0x0A && acl.size() >= 14) {
+                    SendL2capPacket(0x0001, { 0x0B, acl[9], 0x04, 0x00, acl[12], acl[13], 0x01, 0x00 });
+                    continue;
+                }
+
+                // Сценарий А: наушники сами открывают медиа-канал (PSM 0x0019)
+                if (mediaExpected && !mediaOpen && cid == 0x0001 && code == 0x02 && acl.size() >= 16 &&
+                    (acl[12] | (uint16_t(acl[13]) << 8)) == 0x0019) {
+                    m_avdtpMediaCid = acl[14] | (uint16_t(acl[15]) << 8);
+                    // По спецификации L2CAP: destCid - наш канал, srcCid - канал наушников
+                    SendL2capPacket(0x0001, { 0x03, acl[9], 0x08, 0x00, 0x41, 0x00, acl[14], acl[15], 0x00, 0x00, 0x00, 0x00 });
+                    mediaOpen = true;
+                    Diag("Медиа-канал открыли наушники");
+                    if (expectedCode == 0x02) return true;
+                    if (expectedCode == 0x03) return false;   // наш исходящий запрос больше не нужен
+                    continue;
+                }
+
+                // Connection Pending: ждем финальный ответ
+                if (expectedCode == 0x03 && cid == 0x0001 && code == 0x03 && acl.size() >= 18 &&
+                    (acl[16] | (uint16_t(acl[17]) << 8)) == 0x0001) {
                     continue;
                 }
 
                 if (expectedLocalCid == 0x0040 && cid == 0x0040 && code == expectedCode + 1) {
                     std::cerr << "  [BT] Наушники отклонили AVDTP-команду (signal 0x" << std::hex
                         << int(acl.size() > 9 ? acl[9] : 0) << std::dec << ").\n";
+                    avdtpRejected = true;
                     return false;
                 }
 
@@ -844,6 +913,10 @@ bool BtCore::ConnectA2DP(const std::array<uint8_t, 6>& targetMac, uint32_t cod) 
     std::stable_sort(choices.begin(), choices.end(),
         [](const CodecChoice& a, const CodecChoice& b) { return a.type > b.type; });
     if (choices.empty() || choices.back().type != CodecType::SBC) choices.push_back(DefaultSbc(m_remoteSeid));
+#if DS_FORCE_SBC
+    choices.erase(choices.begin(), choices.end() - 1);   // SBC всегда последний
+    Diag("Принудительно выбран SBC");
+#endif
 
     for (size_t i = 0; i < choices.size(); ++i) {
         const CodecChoice& choice = choices[i];
@@ -870,6 +943,7 @@ bool BtCore::ConnectA2DP(const std::array<uint8_t, 6>& targetMac, uint32_t cod) 
 
         if (ok || last) {
             std::vector<uint8_t> avdtpOpen = { 0x20, 0x06, uint8_t(m_remoteSeid << 2) };
+            mediaExpected = true;
             SendL2capPacket(m_avdtpSignalingCid, avdtpOpen);
             ok = waitL2capResponse(0x0040, 0x22, resp, 800);
         }
@@ -878,25 +952,49 @@ bool BtCore::ConnectA2DP(const std::array<uint8_t, 6>& targetMac, uint32_t cod) 
         std::cout << "  [CODEC] " << CodecName(choice.type) << " не принят, пробуем следующий...\n";
         SendL2capPacket(m_avdtpSignalingCid, { 0x50, 0x0A, uint8_t(m_remoteSeid << 2) });   // AVDTP Abort
         waitL2capResponse(0x0040, 0x52, resp, 500);
+        mediaExpected = mediaOpen = mediaPeerCfg = false;
+        m_avdtpMediaCid = 0x0041;
     }
 
-    std::vector<uint8_t> l2capMediaReq = { 0x02, 0x03, 0x04, 0x00, 0x19, 0x00, 0x41, 0x00 };
-    SendL2capPacket(0x0001, l2capMediaReq);
-    if (waitL2capResponse(0x0001, 0x03, resp, 1500) && resp.size() >= 12) {
-        m_avdtpMediaCid = resp[4] | (uint16_t(resp[5]) << 8);
-        std::cout << "  [BT] Медиа-канал L2CAP открыт (Remote Media CID: 0x" << std::hex << m_avdtpMediaCid << std::dec << ")\n";
-        std::vector<uint8_t> cfgMedia = {
-            0x04, 0x04, 0x08, 0x00,
-            uint8_t(m_avdtpMediaCid & 0xFF), uint8_t(m_avdtpMediaCid >> 8),
-            0x00, 0x00, 0x01, 0x02, 0xA0, 0x02
-        };
-        SendL2capPacket(0x0001, cfgMedia);
-        waitL2capResponse(0x0001, 0x05, resp, 800);
+    // Сначала даем наушникам открыть медиа-канал самим (сценарий А)
+    if (!mediaOpen) waitL2capResponse(0x0001, 0x02, resp, 500);
+
+    // Сценарий Б: открываем медиа-канал сами
+    if (!mediaOpen) {
+        std::vector<uint8_t> l2capMediaReq = { 0x02, 0x03, 0x04, 0x00, 0x19, 0x00, 0x41, 0x00 };
+        SendL2capPacket(0x0001, l2capMediaReq);
+        if (waitL2capResponse(0x0001, 0x03, resp, 3000) && resp.size() >= 12 &&
+            resp[6] == 0x41 && resp[7] == 0x00 && resp[8] == 0x00 && resp[9] == 0x00) {
+            m_avdtpMediaCid = resp[4] | (uint16_t(resp[5]) << 8);
+            mediaOpen = true;
+            Diag("Медиа-канал открыли мы");
+        }
     }
+
+    if (!mediaOpen) {
+        std::cerr << "  [BT] Медиа-канал L2CAP не открыт, AVDTP Start не отправляется.\n";
+        return false;
+    }
+    std::cout << "  [BT] Медиа-канал L2CAP открыт (Remote Media CID: 0x" << std::hex << m_avdtpMediaCid << std::dec << ")\n";
+
+    std::vector<uint8_t> cfgMedia = {
+        0x04, 0x04, 0x08, 0x00,
+        uint8_t(m_avdtpMediaCid & 0xFF), uint8_t(m_avdtpMediaCid >> 8),
+        0x00, 0x00, 0x01, 0x02, 0xA0, 0x02
+    };
+    SendL2capPacket(0x0001, cfgMedia);
+    const bool cfgAnswered = waitL2capResponse(0x0001, 0x05, resp, 800);
+    if (cfgAnswered) Diag("Configure Response (ожидался медиа-канал, SCID 0x41):", resp.data(), resp.size());
+    else Diag("Configure Response медиа-канала: таймаут");
+    if (!mediaPeerCfg) waitL2capResponse(0x0001, 0x04, resp, 800);
+    Diag(mediaPeerCfg ? "Configure Request наушников: получен, ответ отправлен" : "Configure Request наушников: не получен");
 
     std::vector<uint8_t> avdtpStart = { 0x30, 0x07, uint8_t(m_remoteSeid << 2) };
     SendL2capPacket(m_avdtpSignalingCid, avdtpStart);
-    waitL2capResponse(0x0040, 0x32, resp, 800);
+    avdtpRejected = false;
+    const bool started = waitL2capResponse(0x0040, 0x32, resp, 800);
+    if (started) Diag("AVDTP Start: принят", resp.data(), resp.size());
+    else Diag(avdtpRejected ? "AVDTP Start: отклонён" : "AVDTP Start: таймаут, ответа нет");
 
     std::cout << "  [BT] Профиль A2DP Stereo (44.1 кГц, " << CodecName(m_codec) << ") активирован!\n";
     return true;
@@ -914,6 +1012,8 @@ bool BtCore::StartAudioStream() {
         while (g_readersRun.load()) {
             if (!m_usb.ReadHciEvent(ev, 100)) continue;
             TrackCredits(ev);
+            // 0x13 (Number Of Completed Packets) слишком частое: только считаем
+            if (!ev.empty() && ev[0] != 0x13) Diag("HCI-событие", ev.data(), ev.size());
             if (ev.size() >= 6 && ev[0] == 0x05 && ev[2] == 0x00 &&
                 (ev[3] | (uint16_t(ev[4]) << 8)) == m_aclHandle) {
                 std::cout << "  [BT] Наушники разорвали связь (причина 0x" << std::hex << int(ev[5]) << std::dec << ").\n";
@@ -925,9 +1025,13 @@ bool BtCore::StartAudioStream() {
 
     // Входящие данные: отвечаем на служебные L2CAP-запросы наушников
     g_aclThread = std::thread([this]() {
+#if DS_BATTERY
         const BtDeviceInfo target{ m_remoteMac, "", 0, m_remoteCod };
         g_battery.Start([this](uint16_t cid, const std::vector<uint8_t>& data) { SendL2capPacket(cid, data); },
             target.TypeLabel());
+#else
+        Diag("Канал батареи отключен");
+#endif
 
         std::vector<uint8_t> part, acl;
         while (g_readersRun.load()) {
@@ -942,6 +1046,9 @@ bool BtCore::StartAudioStream() {
 
             const uint16_t cid = uint16_t(acl[6] | (acl[7] << 8));
             const std::vector<uint8_t> payload(acl.begin() + 8, acl.begin() + 8 + (acl[4] | (acl[5] << 8)));
+            std::ostringstream in;
+            in << "Входящий L2CAP, CID 0x" << std::hex << cid;
+            Diag(in.str(), payload.data(), payload.size());
             if (g_battery.OnPacket(cid, payload)) continue;
             if (cid != 0x0001 || acl.size() < 12) continue;
             const uint8_t code = acl[8], id = acl[9];
@@ -995,6 +1102,7 @@ void BtCore::AudioStreamLoop() {
                 << ") | пик: " << peak << " / 32767 | ошибок: " << failed
                 << " | свободно буферов: " << g_aclCredits.load() << "/" << g_aclTotal.load() << "\n";
 #endif
+            Diag("Подтверждено ACL-пакетов за интервал: " + std::to_string(g_diagCompleted.exchange(0)));
             sent = failed = 0;
             peak = 0;
             lastReport = now;
